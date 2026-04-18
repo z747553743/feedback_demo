@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
@@ -135,6 +136,32 @@ def _make_app(
     proj = project_root.resolve()
     web_root = web_root.resolve()
 
+    active_ws_by_user: dict[str, web.WebSocketResponse] = {}
+    inflight_by_user: dict[str, dict[str, Any]] = {}
+    ws_registry_lock = asyncio.Lock()
+
+    async def register_ws(uid: str, websocket: web.WebSocketResponse) -> None:
+        async with ws_registry_lock:
+            active_ws_by_user[uid] = websocket
+
+    async def unregister_ws(uid: str, websocket: web.WebSocketResponse) -> None:
+        async with ws_registry_lock:
+            if active_ws_by_user.get(uid) is websocket:
+                active_ws_by_user.pop(uid, None)
+
+    async def deliver_to_user(uid: str, obj: dict[str, Any]) -> bool:
+        """向该用户当前活跃的 WebSocket 投递消息（支持断线重连后的新连接）。"""
+        async with ws_registry_lock:
+            target = active_ws_by_user.get(uid)
+        if target is None or target.closed:
+            return False
+        try:
+            await target.send_str(json.dumps(obj, ensure_ascii=False))
+            return True
+        except Exception as e:
+            logger.warning("[节点=ws.deliver] 投递失败 user_id=%s err=%s", uid, e)
+            return False
+
     async def api_admin_bugs(_request: web.Request) -> web.Response:
         items = _read_bugs_from_jsonl(proj)
         return web.json_response({"items": items})
@@ -253,11 +280,29 @@ def _make_app(
 
                     mtype = (data.get("type") or "").strip()
 
+                    if mtype == "ping":
+                        out: dict[str, Any] = {"type": "pong", "t": _now_iso_z()}
+                        ct = data.get("t")
+                        if ct is not None:
+                            out["client_t"] = ct
+                        await send_json(out)
+                        continue
+
                     if mtype == "init":
                         uid = (data.get("user_id") or "h5-user").strip() or "h5-user"
                         user_id = uid
+                        await register_ws(uid, ws)
                         turns = await asyncio.to_thread(history_store.load_turns, uid)
-                        await send_json({"type": "history", "turns": turns})
+                        async with ws_registry_lock:
+                            inflight = inflight_by_user.get(uid)
+                        inflight_payload = dict(inflight) if inflight else None
+                        await send_json(
+                            {
+                                "type": "history",
+                                "turns": turns,
+                                "inflight": inflight_payload,
+                            }
+                        )
                         continue
 
                     if mtype == "message":
@@ -275,10 +320,26 @@ def _make_app(
                                 {"type": "error", "message": "content 不能为空"}
                             )
                             continue
+                        request_id = str(uuid.uuid4())
                         submitted_at = _now_iso_z()
+                        async with ws_registry_lock:
+                            inflight_by_user[user_id] = {
+                                "request_id": request_id,
+                                "content": content,
+                                "submitted_at": submitted_at,
+                            }
+                        await send_json(
+                            {
+                                "type": "accepted",
+                                "request_id": request_id,
+                                "content": content,
+                                "submitted_at": submitted_at,
+                            }
+                        )
                         logger.info(
-                            "[节点=ws.feedback] user_id=%s submitted_at=%s content=%s",
+                            "[节点=ws.feedback] user_id=%s request_id=%s submitted_at=%s content=%s",
                             user_id,
+                            request_id,
                             submitted_at,
                             preview_for_log(content),
                         )
@@ -302,7 +363,14 @@ def _make_app(
                         try:
                             outcome = await asyncio.to_thread(run_pipeline)
                         except RuntimeError as e:
-                            await send_json({"type": "error", "message": str(e)})
+                            async with ws_registry_lock:
+                                cur = inflight_by_user.get(user_id)
+                                if cur and cur.get("request_id") == request_id:
+                                    inflight_by_user.pop(user_id, None)
+                            await deliver_to_user(
+                                user_id,
+                                {"type": "error", "message": str(e), "request_id": request_id},
+                            )
                             continue
 
                         outcome_json = outcome_to_jsonable(outcome)
@@ -312,11 +380,29 @@ def _make_app(
                             content,
                             outcome_json,
                         )
+                        async with ws_registry_lock:
+                            cur = inflight_by_user.get(user_id)
+                            if cur and cur.get("request_id") == request_id:
+                                inflight_by_user.pop(user_id, None)
                         logger.info(
-                            "[节点=ws.feedback.done] feedback_type=%s",
+                            "[节点=ws.feedback.done] feedback_type=%s request_id=%s",
                             outcome.classification.feedback_type.value,
+                            request_id,
                         )
-                        await send_json({"type": "outcome", "outcome": outcome_json})
+                        delivered = await deliver_to_user(
+                            user_id,
+                            {
+                                "type": "outcome",
+                                "request_id": request_id,
+                                "outcome": outcome_json,
+                            },
+                        )
+                        if not delivered:
+                            logger.warning(
+                                "[节点=ws.feedback] outcome 未能投递（无活跃连接）request_id=%s user_id=%s",
+                                request_id,
+                                user_id,
+                            )
                         continue
 
                     await send_json(
@@ -327,6 +413,8 @@ def _make_app(
                     logger.warning("[节点=ws] WebSocket 错误")
                     break
         finally:
+            if user_id is not None:
+                await unregister_ws(user_id, ws)
             await ws.close()
         return ws
 

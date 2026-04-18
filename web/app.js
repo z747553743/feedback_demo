@@ -10,6 +10,20 @@
   let ws = null;
   /** @type {boolean} */
   let sessionReady = false;
+  /** @type {string|null} */
+  let inFlightRequestId = null;
+  /** @type {string|null} */
+  let inFlightContent = null;
+  let reconnectTimer = null;
+  let reconnectAttempt = 0;
+  const reconnectMaxMs = 30000;
+  /** @type {ReturnType<typeof setInterval>|null} */
+  let heartbeatTimer = null;
+  const HEARTBEAT_MS = 10000;
+  /** @type {boolean} */
+  let suppressReconnect = false;
+  /** @type {boolean} */
+  let initialConnectTouched = false;
 
   function getOrCreateUserId() {
     let id = localStorage.getItem(STORAGE_KEY);
@@ -132,6 +146,46 @@
     return p + "//" + location.host + "/ws";
   }
 
+  function clearReconnectTimer() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function clearHeartbeat() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function startHeartbeat() {
+    clearHeartbeat();
+    heartbeatTimer = setInterval(function () {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "ping", t: Date.now() }));
+        } catch (_) {}
+      }
+    }, HEARTBEAT_MS);
+  }
+
+  function scheduleReconnect() {
+    clearReconnectTimer();
+    const base = Math.min(
+      reconnectMaxMs,
+      1000 * Math.pow(2, Math.min(reconnectAttempt, 5))
+    );
+    const jitter = Math.random() * 400;
+    const delay = base + jitter;
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      connectWs();
+    }, delay);
+  }
+
   function setComposerEnabled(on) {
     inputEl.disabled = !on;
     sendBtn.disabled = !on;
@@ -157,13 +211,25 @@
       return;
     }
 
+    if (data.type === "pong") {
+      return;
+    }
+
     if (data.type === "history") {
       clearMessages();
       sessionReady = true;
+      reconnectAttempt = 0;
+      clearReconnectTimer();
       setComposerEnabled(true);
       const turns = data.turns || [];
-      if (turns.length === 0) {
+      const inflight = data.inflight || null;
+      const clientPending =
+        inFlightRequestId !== null && inFlightContent !== null;
+      if (turns.length === 0 && !inflight && !clientPending) {
         showEmptyHint();
+        inFlightRequestId = null;
+        inFlightContent = null;
+        hideTyping();
       } else {
         removeEmptyHint();
         for (const t of turns) {
@@ -174,12 +240,49 @@
             appendAssistant(formatOutcome(t.outcome));
           }
         }
+        if (inflight && inflight.content) {
+          appendUser(String(inflight.content));
+          showTyping();
+          inFlightRequestId = inflight.request_id || "pending";
+          inFlightContent = String(inflight.content);
+        } else if (
+          clientPending &&
+          turns.length &&
+          turns[turns.length - 1].user_content === inFlightContent &&
+          turns[turns.length - 1].outcome
+        ) {
+          inFlightRequestId = null;
+          inFlightContent = null;
+          hideTyping();
+        } else if (clientPending) {
+          appendUser(inFlightContent);
+          hideTyping();
+          appendAssistant(
+            '<div class="bubble error">连接曾中断，上一条可能未送达，请重新发送。</div><div class="meta">助手</div>'
+          );
+          inFlightRequestId = null;
+          inFlightContent = null;
+        } else {
+          inFlightRequestId = null;
+          inFlightContent = null;
+          hideTyping();
+        }
+      }
+      return;
+    }
+
+    if (data.type === "accepted") {
+      inFlightRequestId = data.request_id || inFlightRequestId;
+      if (data.content) {
+        inFlightContent = String(data.content);
       }
       return;
     }
 
     if (data.type === "outcome") {
       hideTyping();
+      inFlightRequestId = null;
+      inFlightContent = null;
       appendAssistant(formatOutcome(data.outcome));
       setComposerEnabled(true);
       inputEl.focus();
@@ -188,6 +291,8 @@
 
     if (data.type === "error") {
       hideTyping();
+      inFlightRequestId = null;
+      inFlightContent = null;
       appendAssistant(
         '<div class="bubble error">' +
           escapeHtml(data.message || "错误") +
@@ -214,10 +319,14 @@
           '</div><div class="meta">助手</div>'
       );
       setComposerEnabled(true);
+      scheduleReconnect();
       return;
     }
 
     ws.onopen = function () {
+      reconnectAttempt = 0;
+      clearReconnectTimer();
+      startHeartbeat();
       persistUserId();
       ws.send(
         JSON.stringify({
@@ -234,28 +343,54 @@
     ws.onerror = function () {};
 
     ws.onclose = function () {
+      clearHeartbeat();
+      if (suppressReconnect) {
+        suppressReconnect = false;
+        ws = null;
+        sessionReady = false;
+        inFlightRequestId = null;
+        inFlightContent = null;
+        hideTyping();
+        return;
+      }
       const hadSession = sessionReady;
+      const waitOutcome = inFlightRequestId !== null;
       ws = null;
       sessionReady = false;
       if (!hadSession) {
         hideTyping();
-        clearMessages();
-        appendAssistant(
-          '<div class="bubble error">无法连接服务器，请确认本页地址可访问且服务已启动</div><div class="meta">助手</div>'
-        );
-        showEmptyHint();
-      } else {
-        hideTyping();
-        appendAssistant(
-          '<div class="bubble error">连接已断开，请刷新页面后继续使用</div><div class="meta">助手</div>'
-        );
+        inFlightRequestId = null;
+        inFlightContent = null;
+        if (!initialConnectTouched) {
+          initialConnectTouched = true;
+          clearMessages();
+          appendAssistant(
+            '<div class="bubble error">无法连接服务器，将自动重试。请确认服务已启动。</div><div class="meta">助手</div>'
+          );
+          showEmptyHint();
+        }
+        setComposerEnabled(false);
+        scheduleReconnect();
+        return;
       }
-      setComposerEnabled(true);
+      if (!waitOutcome) {
+        hideTyping();
+        inFlightRequestId = null;
+        inFlightContent = null;
+      }
+      setComposerEnabled(false);
+      scheduleReconnect();
     };
   }
 
   function reconnectForUserChange() {
     persistUserId();
+    suppressReconnect = true;
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+    inFlightRequestId = null;
+    inFlightContent = null;
+    initialConnectTouched = false;
     if (ws) {
       try {
         ws.close();
@@ -264,6 +399,7 @@
     }
     clearMessages();
     showEmptyHint();
+    suppressReconnect = false;
     connectWs();
   }
 
@@ -282,11 +418,15 @@
     inputEl.value = "";
     inputEl.style.height = "auto";
     setComposerEnabled(false);
+    inFlightRequestId = "pending";
+    inFlightContent = text;
     showTyping();
     try {
       ws.send(JSON.stringify({ type: "message", content: text }));
     } catch (e) {
       hideTyping();
+      inFlightRequestId = null;
+      inFlightContent = null;
       appendAssistant(
         '<div class="bubble error">' +
           escapeHtml(e.message || String(e)) +
