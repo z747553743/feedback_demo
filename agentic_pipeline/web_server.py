@@ -17,7 +17,13 @@ from aiohttp import WSMsgType, web
 
 from agentic_pipeline.bootstrap import create_pipeline
 from agentic_pipeline.chat_history import ChatHistoryStore, format_prior_turns_for_classifier
-from agentic_pipeline.models import FeedbackOutcome, FeedbackRequest
+from agentic_pipeline.models import (
+    ClassificationResult,
+    FeedbackOutcome,
+    FeedbackRequest,
+    FeedbackType,
+)
+from agentic_pipeline.providers import routing_async_hint
 from agentic_pipeline.services import (
     FeedbackPipeline,
     configure_pipeline_logging,
@@ -100,12 +106,16 @@ def _read_doc_under_docs(project_root: Path, rel: str) -> tuple[Path | None, str
     return target, target.read_text(encoding="utf-8", errors="replace")
 
 
-def outcome_to_jsonable(outcome: FeedbackOutcome) -> dict[str, Any]:
+def outcome_to_jsonable(
+    outcome: FeedbackOutcome, *, routing_only: bool = False
+) -> dict[str, Any]:
     c = outcome.classification
     d: dict[str, Any] = {
         "feedback_type": c.feedback_type.value,
         "reason": c.reason,
     }
+    if routing_only:
+        d["routing_only"] = True
     if outcome.consultation_reply:
         d["consultation_reply"] = {"message": outcome.consultation_reply.message}
     if outcome.bug_record:
@@ -343,14 +353,14 @@ def _make_app(
                             preview_for_log(content),
                         )
 
-                        def run_pipeline() -> FeedbackOutcome:
+                        def run_classify_only() -> ClassificationResult:
                             with pl_lock:
                                 pl = pipeline_holder.get("pipeline")
                                 if pl is None:
                                     raise RuntimeError("流水线未初始化")
                                 turns = history_store.load_turns(user_id)
                                 ctx = format_prior_turns_for_classifier(turns)
-                                return pl.handle_feedback(
+                                return pl.classify_feedback(
                                     FeedbackRequest(
                                         user_id=user_id,
                                         content=content,
@@ -360,7 +370,65 @@ def _make_app(
                                 )
 
                         try:
-                            outcome = await asyncio.to_thread(run_pipeline)
+                            classification = await asyncio.to_thread(run_classify_only)
+                        except RuntimeError as e:
+                            async with ws_registry_lock:
+                                cur = inflight_by_user.get(user_id)
+                                if cur and cur.get("request_id") == request_id:
+                                    inflight_by_user.pop(user_id, None)
+                            await deliver_to_user(
+                                user_id,
+                                {"type": "error", "message": str(e), "request_id": request_id},
+                            )
+                            continue
+
+                        if classification.feedback_type in (
+                            FeedbackType.BUG,
+                            FeedbackType.FEATURE,
+                        ):
+                            hint = routing_async_hint(classification.feedback_type)
+                            first_reason = classification.reason.rstrip()
+                            if hint:
+                                first_reason = f"{first_reason}\n\n{hint}"
+                            partial_payload: dict[str, Any] = {
+                                "feedback_type": classification.feedback_type.value,
+                                "reason": first_reason,
+                                "routing_only": True,
+                            }
+                            delivered_partial = await deliver_to_user(
+                                user_id,
+                                {
+                                    "type": "outcome",
+                                    "request_id": request_id,
+                                    "outcome": partial_payload,
+                                },
+                            )
+                            if not delivered_partial:
+                                logger.warning(
+                                    "[节点=ws.feedback] routing 首包未能投递 request_id=%s user_id=%s",
+                                    request_id,
+                                    user_id,
+                                )
+
+                        def run_finalize() -> FeedbackOutcome:
+                            with pl_lock:
+                                pl = pipeline_holder.get("pipeline")
+                                if pl is None:
+                                    raise RuntimeError("流水线未初始化")
+                                turns = history_store.load_turns(user_id)
+                                ctx = format_prior_turns_for_classifier(turns)
+                                return pl.finalize_after_classify(
+                                    FeedbackRequest(
+                                        user_id=user_id,
+                                        content=content,
+                                        submitted_at=submitted_at,
+                                        conversation_history=ctx,
+                                    ),
+                                    classification,
+                                )
+
+                        try:
+                            outcome = await asyncio.to_thread(run_finalize)
                         except RuntimeError as e:
                             async with ws_registry_lock:
                                 cur = inflight_by_user.get(user_id)

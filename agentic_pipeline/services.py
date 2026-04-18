@@ -120,19 +120,36 @@ class FeedbackPipeline:
         self._feature_service = feature_service
         self.doc_libraries = doc_libraries
 
-    def handle_feedback(self, request: FeedbackRequest) -> FeedbackOutcome:
-        logger.info(
-            "[节点=pipeline.enter] user_id=%s submitted_at=%s content=%s",
-            request.user_id,
-            request.submitted_at,
-            preview_for_log(request.content),
-        )
+    def classify_feedback(self, request: FeedbackRequest) -> ClassificationResult:
+        """仅执行分流判定（供 WebSocket 首包快速返回）。"""
         result = self._classifier.classify(request)
         logger.info(
             "[节点=pipeline.classify] feedback_type=%s reason=%s",
             result.feedback_type.value,
             preview_for_log(result.reason, 160),
         )
+        return result
+
+    def complete_bug_branch(
+        self, request: FeedbackRequest, classification: ClassificationResult
+    ) -> FeedbackOutcome:
+        logger.info("[节点=pipeline.branch_async] -> bugfix")
+        bug = self._bugfix_service.handle(request)
+        logger.info("[节点=pipeline.exit_async] outcome=bug_record")
+        return FeedbackOutcome(classification=classification, bug_record=bug)
+
+    def complete_feature_branch(
+        self, request: FeedbackRequest, classification: ClassificationResult
+    ) -> FeedbackOutcome:
+        logger.info("[节点=pipeline.branch_async] -> feature_doc")
+        doc = self._feature_service.handle(request)
+        logger.info("[节点=pipeline.exit_async] outcome=feature_doc")
+        return FeedbackOutcome(classification=classification, feature_doc=doc)
+
+    def finalize_after_classify(
+        self, request: FeedbackRequest, result: ClassificationResult
+    ) -> FeedbackOutcome:
+        """在已得到分流结果的前提下走各分支，不再调用分类器。"""
         if result.feedback_type == FeedbackType.CONSULTATION:
             logger.info(
                 "[节点=pipeline.branch] -> consultation (reply=classifier.reason, no consultation LLM)"
@@ -141,15 +158,19 @@ class FeedbackPipeline:
             logger.info("[节点=pipeline.exit] outcome=consultation_reply")
             return FeedbackOutcome(classification=result, consultation_reply=reply)
         if result.feedback_type == FeedbackType.BUG:
-            logger.info("[节点=pipeline.branch] -> bugfix")
-            bug = self._bugfix_service.handle(request)
-            logger.info("[节点=pipeline.exit] outcome=bug_record")
-            return FeedbackOutcome(classification=result, bug_record=bug)
+            return self.complete_bug_branch(request, result)
         if result.feedback_type == FeedbackType.FEATURE:
-            logger.info("[节点=pipeline.branch] -> feature_doc")
-            doc = self._feature_service.handle(request)
-            logger.info("[节点=pipeline.exit] outcome=feature_doc")
-            return FeedbackOutcome(classification=result, feature_doc=doc)
+            return self.complete_feature_branch(request, result)
         logger.info("[节点=pipeline.exit] outcome=classification_only (unknown)")
         return FeedbackOutcome(classification=result)
+
+    def handle_feedback(self, request: FeedbackRequest) -> FeedbackOutcome:
+        logger.info(
+            "[节点=pipeline.enter] user_id=%s submitted_at=%s content=%s",
+            request.user_id,
+            request.submitted_at,
+            preview_for_log(request.content),
+        )
+        result = self.classify_feedback(request)
+        return self.finalize_after_classify(request, result)
 

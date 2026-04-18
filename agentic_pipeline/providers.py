@@ -53,6 +53,16 @@ from agentic_pipeline.models import (
 
 logger = logging.getLogger(__name__)
 
+
+def routing_async_hint(feedback_type: FeedbackType) -> str:
+    """分流为 bug / feature 后，在首条客服回复之后追加的异步处理提示（WebSocket 首包展示用）。"""
+    if feedback_type == FeedbackType.BUG:
+        return "正在结合代码库为您做详细分析，请稍候…"
+    if feedback_type == FeedbackType.FEATURE:
+        return "正在为您起草需求说明文档，请稍候…"
+    return ""
+
+
 # 全局大模型调用排队：默认 2 QPS；排队（含等待前置槽位）总超时默认 20s
 _ARK_LLM_QPS = float(os.getenv("ARK_LLM_QPS", "2"))
 _ARK_LLM_QUEUE_TIMEOUT_S = float(os.getenv("ARK_LLM_QUEUE_TIMEOUT_S", "20"))
@@ -99,7 +109,7 @@ def _log_preview(text: str, max_len: int = 200) -> str:
 
 def _feature_not_supported_message(feature_name: str) -> str:
     feature = feature_name.strip() or "新产品功能需求"
-    return f"您说的功能《{feature}》目前系统还不支持，我们会尽快提上日程，敬请期待！"
+    return f"您说的功能《{feature}》已记录到系统，我们会尽快提上日程，敬请期待！"
 
 _CODE_FILE_SUFFIXES = frozenset(
     {".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".go", ".rs", ".mod", ".sum"}

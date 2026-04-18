@@ -282,10 +282,18 @@
     }
 
     if (data.type === "outcome") {
+      const oc = data.outcome || {};
+      if (oc.routing_only) {
+        hideTyping();
+        appendAssistant(formatOutcome(oc));
+        showTyping();
+        setComposerEnabled(false);
+        return;
+      }
       hideTyping();
       inFlightRequestId = null;
       inFlightContent = null;
-      appendAssistant(formatOutcome(data.outcome));
+      appendAssistant(formatOutcome(oc));
       setComposerEnabled(true);
       inputEl.focus();
       return;
