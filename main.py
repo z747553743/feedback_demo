@@ -21,10 +21,10 @@ def _print_outcome(outcome: FeedbackOutcome) -> None:
         print(outcome.consultation_reply.message)
     if outcome.bug_record:
         b = outcome.bug_record
-        print(f"已记录 Bug：{b.title}\n{b.detail}")
+        print(b.detail)
     if outcome.feature_doc:
         d = outcome.feature_doc
-        print(f"已生成需求文档：{d.output_path}\n标题：{d.title}")
+        print(d.content or "您说的功能《新产品功能需求》目前系统还不支持，我们会尽快提上日程，敬请期待！")
     print()
 
 

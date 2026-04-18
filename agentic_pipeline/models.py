@@ -36,6 +36,10 @@ class BugRecord:
     submitted_at: str
     title: str
     detail: str
+    # 完整分析/检索记录，仅写入存储；API 仅暴露 detail（用户提示语）
+    internal_detail: str | None = None
+    # 由大模型分级：P0 阻塞主功能 / P1 偶发或影响非主要功能 / P2 轻微或非主功能或样式
+    severity: str = "P2"
 
 
 @dataclass(frozen=True)

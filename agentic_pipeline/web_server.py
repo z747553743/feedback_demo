@@ -115,13 +115,12 @@ def outcome_to_jsonable(outcome: FeedbackOutcome) -> dict[str, Any]:
             "submitted_at": b.submitted_at,
             "title": b.title,
             "detail": b.detail,
+            "severity": b.severity,
         }
     if outcome.feature_doc:
         fd = outcome.feature_doc
         d["feature_doc"] = {
-            "title": fd.title,
-            "content": fd.content,
-            "output_path": fd.output_path,
+            "message": fd.content,
         }
     return d
 

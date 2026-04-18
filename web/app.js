@@ -84,25 +84,27 @@
   function formatOutcome(data) {
     const t = typeLabel(data.feedback_type);
     let body = '<span class="tag">' + t + "</span>";
-    body += '<div class="bubble">【' + t + "】" + escapeHtml(data.reason || "");
-    if (data.consultation_reply && data.consultation_reply.message) {
-      body += "\n\n" + escapeHtml(data.consultation_reply.message);
-    }
+    // Bug 分流：用户侧只展示 BugAnalyzer 生成的 detail（与 _user_ack_detail 一致），
+    // 不把分类器 reason（内部判定说明/复述）与 detail 拼在一起。
     if (data.bug_record) {
       const b = data.bug_record;
       body +=
-        "\n\n已记录 Bug：" +
-        escapeHtml(b.title || "") +
-        "\n" +
-        escapeHtml(b.detail || "");
+        '<div class="bubble">' +
+        escapeHtml(b.detail || data.reason || "") +
+        "</div><div class=\"meta\">助手</div>";
+      return body;
     }
     if (data.feature_doc) {
       const d = data.feature_doc;
       body +=
-        "\n\n已生成需求文档：" +
-        escapeHtml(d.output_path || "") +
-        "\n标题：" +
-        escapeHtml(d.title || "");
+        '<div class="bubble">' +
+        escapeHtml(d.message || data.reason || "") +
+        "</div><div class=\"meta\">助手</div>";
+      return body;
+    }
+    body += '<div class="bubble">【' + t + "】" + escapeHtml(data.reason || "");
+    if (data.consultation_reply && data.consultation_reply.message) {
+      body += "\n\n" + escapeHtml(data.consultation_reply.message);
     }
     body += '</div><div class="meta">助手</div>';
     return body;

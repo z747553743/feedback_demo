@@ -41,6 +41,7 @@
           <thead>
             <tr>
               <th>标题</th>
+              <th>严重度</th>
               <th>用户</th>
               <th>提交时间</th>
               <th>记录时间</th>
@@ -67,6 +68,29 @@
       clip: rect(0, 0, 0, 0);
       white-space: nowrap;
       border: 0;
+    }
+    .cell-sev {
+      white-space: nowrap;
+    }
+    .sev {
+      display: inline-block;
+      font-size: 0.75rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      padding: 0.15rem 0.45rem;
+      border-radius: 0.25rem;
+    }
+    .sev-p0 {
+      background: rgba(185, 28, 28, 0.15);
+      color: #b91c1c;
+    }
+    .sev-p1 {
+      background: rgba(180, 83, 9, 0.15);
+      color: #b45309;
+    }
+    .sev-p2 {
+      background: rgba(55, 65, 81, 0.12);
+      color: #374151;
     }
   </style>
   <script>
@@ -95,6 +119,7 @@
         const hay = [
           row.bug_title,
           row.bug_detail,
+          row.severity,
           row.user_id,
           row.submitted_at,
           row.created_at,
@@ -122,10 +147,18 @@
           const tr = document.createElement("tr");
           tr.dataset.idx = String(idx);
           const title = row.bug_title || "（无标题）";
+          const sev = (row.severity || "—").toString().toUpperCase();
+          const sevClass =
+            sev === "P0" ? "sev sev-p0" : sev === "P1" ? "sev sev-p1" : sev === "P2" ? "sev sev-p2" : "sev";
           tr.innerHTML =
             '<td class="cell-title">' +
             esc(title) +
             "</td>" +
+            '<td class="cell-sev"><span class="' +
+            sevClass +
+            '">' +
+            esc(sev) +
+            "</span></td>" +
             '<td class="mono">' +
             esc(row.user_id || "—") +
             "</td>" +
@@ -140,7 +173,7 @@
           detailTr.className = "detail-row";
           detailTr.hidden = true;
           const detailTd = document.createElement("td");
-          detailTd.colSpan = 4;
+          detailTd.colSpan = 5;
           detailTd.innerHTML =
             '<div class="detail-inner">' +
             '<h3>详情（bug_detail）</h3>' +

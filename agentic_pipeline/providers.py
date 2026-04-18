@@ -96,6 +96,11 @@ def _log_preview(text: str, max_len: int = 200) -> str:
         return one
     return one[: max_len - 1] + "…"
 
+
+def _feature_not_supported_message(feature_name: str) -> str:
+    feature = feature_name.strip() or "新产品功能需求"
+    return f"您说的功能《{feature}》目前系统还不支持，我们会尽快提上日程，敬请期待！"
+
 _CODE_FILE_SUFFIXES = frozenset(
     {".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".go", ".rs", ".mod", ".sum"}
 )
@@ -175,15 +180,37 @@ _BUG_ANALYSIS_TEXT_QA_TMPL = (
     "- summary：问题复述与影响（中文）\n"
     "- hypothesis：最可能原因（结合代码片段时要引用文件路径）（中文）\n"
     "- suggested_fix：修复思路或排查步骤（中文）\n"
-    "- severity：low|medium|high 之一\n"
+    "- severity：必须是 P0、P1、P2 之一，按下面规则择一（只能输出这三个大写字母串）：\n"
+    "  · P0：阻塞系统主功能（核心流程无法完成、主能力不可用、大面积不可用等）\n"
+    "  · P1：偶发问题，或影响非主要功能（功能性缺陷但非主路径阻断；非「仅样式」类）\n"
+    "  · P2：偶发且对非主要功能影响轻微，或简单样式/排版/配色/文案展示类问题\n"
     "JSON 示例："
-    '{"title":"","summary":"","hypothesis":"","suggested_fix":"","severity":"medium"}\n\n'
+    '{"title":"","summary":"","hypothesis":"","suggested_fix":"","severity":"P1"}\n\n'
     "以下为 LlamaIndex 检索到的相关代码片段：\n"
     "---------------------\n"
     "{context_str}\n"
     "---------------------\n\n"
-    "用户反馈：\n{query_str}\n"
+    "用户侧上下文（含多轮对话摘要与当前反馈，请综合判断）：\n{query_str}\n"
 )
+
+
+def _normalize_bug_severity(raw: str) -> str:
+    """将模型或历史输出统一为 P0 / P1 / P2。"""
+    s = (raw or "").strip()
+    if not s:
+        return "P2"
+    u = s.upper()
+    if u in ("P0", "P1", "P2"):
+        return u
+    low = s.lower()
+    if low in ("high", "critical", "blocker", "severe"):
+        return "P0"
+    if low in ("medium", "med", "moderate"):
+        return "P1"
+    if low in ("low", "minor", "trivial", "cosmetic"):
+        return "P2"
+    return "P2"
+
 
 _FEATURE_DOC_SYSTEM_PROMPT = """你是资深产品经理兼需求分析师。根据「用户反馈上下文」产出一份可直接进入评审的需求说明文档。
 
@@ -201,8 +228,9 @@ _FEATURE_DOC_SYSTEM_PROMPT = """你是资深产品经理兼需求分析师。根
    - 验收标准（Given-When-Then 或检查清单）
    - 风险与依赖
    - 开放问题
-4. 不要输出 JSON、YAML 或 XML；不要用 HTML 标签包裹正文。
-5. 除文档内必要的行内代码或示例外，不要用 Markdown 代码围栏包裹整篇文档。"""
+4. 文档首段标题名字为需求标题
+5. 不要输出 JSON、YAML 或 XML；不要用 HTML 标签包裹正文。
+6. 除文档内必要的行内代码或示例外，不要用 Markdown 代码围栏包裹整篇文档。"""
 
 
 def _strip_outer_markdown_fence(text: str) -> str:
@@ -676,7 +704,7 @@ class PromptClassifier(FeedbackClassifier):
         self._model_name = model_name
         self._doc_libraries = doc_libraries
         self._ark_api_key = os.getenv("ARK_API_KEY", "")
-        self._ark_base_url = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
+        self._ark_base_url = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/coding/v3")
 
     def _keyword_fallback(self, request: FeedbackRequest) -> ClassificationResult:
         text = request.content.lower()
@@ -722,24 +750,39 @@ class PromptClassifier(FeedbackClassifier):
             return out
 
         system_prompt = (
-            "你是用户反馈客服场景下的「诉求分流」助手，根据用户消息中的【参考文档-产品介绍】【参考文档-用户指南】（若有）与完整对话语境做判断，"
-            "采用引导式沟通；请优先用参考文档中的产品事实辅助区分咨询/缺陷/需求。\n\n"
-            "## 工作方式\n"
-            "1. 用户可能多轮补充信息：请阅读【此前对话记录】与【本轮用户输入】，理解诉求演变；"
-            "在信息不足时，你不只负责类型判断，还应像一线客服一样通过追问澄清。\n"
-            "2. 仅当已掌握足以区分下述三类的关键信息时，才将 feedback_type 标为 bug 或 feature。\n"
-            "3. 若仍缺关键信息（例如：故障现象/复现步骤/期望能力/使用场景/与产品规格的对比未说清），"
-            "**必须**输出 feedback_type=consultation，表示暂按「产品咨询」路径处理；"
-            "reason 中写出需要用户补充的信息内容。\n"
-            "4. 信息未收集完成前，统一视为产品咨询场景，不要勉强归类为 bug/feature。\n\n"
-            "## 三类定义\n"
-            "- consultation：产品使用咨询、操作指导、概念说明；"
-            "或信息不足以定性为缺陷/需求时的**统一兜底**。\n"
-            "- bug：可判断为系统异常、报错、崩溃，或功能不符合既有规格且现象可描述。\n"
-            "- feature：可判断为明确的新增能力、改进建议、产品需求（非单纯「怎么用」）。\n\n"
-            "## 输出\n"
-            "只输出一个 JSON 对象，不要其它文字、不要 Markdown 代码块。"
-            "该对象必须满足下列 JSON Schema（字段含义以 schema 内 description 为准）：\n"
+            """你是公司产品负责响应用户反馈的客服，负责判断用户的诉求并分流，根据用户消息中的【参考文档-产品介绍】【参考文档-用户指南】（若有）与完整对话语境做判断，
+采用引导式沟通；请优先用参考文档中的产品事实辅助区分咨询/缺陷/需求。
+
+
+## 工作方式
+
+1. 用户可能多轮补充信息：请阅读【此前对话记录】与【本轮用户输入】，理解诉求演变；
+在信息不足时，你不只负责类型判断，还应像一线客服一样通过追问澄清。
+
+2. 仅当已掌握足以区分下述三类的关键信息时，才将 feedback_type 标为 bug 或 feature。
+
+3. 若仍缺关键信息（例如：故障现象/复现步骤/期望能力/使用场景/与产品规格的对比未说清），
+**必须**输出 feedback_type=consultation，表示暂按「产品咨询」路径处理；
+reason 中写出需要用户补充的信息内容。
+
+4. 信息未收集完成前，统一视为产品咨询场景，收集完成后即归类为 bug/feature。
+
+
+## 三类定义
+
+- consultation：产品使用咨询、操作指导、概念说明；
+或信息不足以定性为缺陷/需求时的**统一兜底**。
+
+- bug：用户反馈的内容可判断为功能不可用、系统异常、报错、崩溃，或功能不符合描述中的其中一种问题。需要收集用户反馈的具体功能以及问题现象，收集完整后即可完成判断。
+
+- feature：不在产品介绍和用户指南信息中，可判断为明确的新增能力、改进建议、产品需求（非单纯「怎么用」）。
+
+
+## 输出
+
+只输出一个 JSON 对象，不要其它文字、不要 Markdown 代码块。
+该对象必须满足下列 JSON Schema（字段含义以 schema 内 description 为准）：
+"""
             + json.dumps(_CLASSIFIER_OUTPUT_JSON_SCHEMA, ensure_ascii=False, indent=2)
         )
 
@@ -825,7 +868,7 @@ class LlmConsultationResponder(ConsultationResponder):
         self._model_name = model_name
         self._ark_api_key = os.getenv("ARK_API_KEY", "")
         self._ark_base_url = os.getenv(
-            "ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"
+            "ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/coding/v3"
         )
 
     def reply(self, request: FeedbackRequest) -> LlmConsultationResponder.Reply:
@@ -1249,7 +1292,7 @@ class DoubaoBugAnalyzer(BugAnalyzer):
         self._model_name = model_name
         self._code_retriever = code_retriever
         self._ark_api_key = os.getenv("ARK_API_KEY", "")
-        self._ark_base_url = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
+        self._ark_base_url = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/coding/v3")
         self._llm: VolcArkOpenAILike | None = None
         self._resolved_model = os.getenv("ARK_MODEL") or self._model_name
         if self._ark_api_key:
@@ -1262,6 +1305,25 @@ class DoubaoBugAnalyzer(BugAnalyzer):
             )
             Settings.llm = self._llm
 
+    @staticmethod
+    def _user_ack_detail(bug_summary: str) -> str:
+        s = bug_summary.strip() or "您的反馈"
+        return f"您反馈的功能问题《{s}》我们已收到，会尽快解决，谢谢！"
+
+    @staticmethod
+    def _bug_analysis_query_text(request: FeedbackRequest) -> str:
+        """供 bug 检索+生成共用：完整会话摘要 + 当前条反馈，避免只把本轮正文传给模型。"""
+        hist = (request.conversation_history or "").strip()
+        current = request.content.strip() or "(空反馈)"
+        if not hist:
+            return current
+        return (
+            "【此前用户与系统/客服的多轮对话】\n"
+            f"{hist}\n\n"
+            "【当前用户反馈】\n"
+            f"{current}"
+        )
+
     def _fallback_record(
         self, request: FeedbackRequest, retrieved_chunk_count: int = 0
     ) -> BugRecord:
@@ -1269,14 +1331,18 @@ class DoubaoBugAnalyzer(BugAnalyzer):
         title = short_content[:40] if short_content else "未命名问题"
         detail_lines = [
             f"source_model={self._resolved_model}",
+            "severity=P2",
             f"user_feedback={request.content}",
             f"retrieved_chunks={retrieved_chunk_count}",
         ]
+        internal = "\n".join(detail_lines)
         return BugRecord(
             user_id=request.user_id,
             submitted_at=request.submitted_at,
             title=title,
-            detail="\n".join(detail_lines),
+            detail=self._user_ack_detail(title),
+            internal_detail=internal,
+            severity="P2",
         )
 
     def analyze(self, request: FeedbackRequest) -> BugRecord:
@@ -1319,7 +1385,7 @@ class DoubaoBugAnalyzer(BugAnalyzer):
                 )
                 return rec
 
-            user_query = request.content.strip() or "(空反馈)"
+            user_query = self._bug_analysis_query_text(request)
             if not _llm_rate_limiter.acquire():
                 logger.warning("[节点=bug_analyzer.analyze] 路径=llm_queue_timeout")
                 rec = self._fallback_record(request, 0)
@@ -1334,8 +1400,8 @@ class DoubaoBugAnalyzer(BugAnalyzer):
             summary = str(payload.get("summary", "")).strip()
             hypothesis = str(payload.get("hypothesis", "")).strip()
             suggested_fix = str(payload.get("suggested_fix", "")).strip()
-            severity = str(payload.get("severity", "")).strip() or "medium"
-            detail = "\n".join(
+            severity = _normalize_bug_severity(str(payload.get("severity", "")))
+            internal_detail = "\n".join(
                 [
                     f"source_model={self._resolved_model}",
                     f"severity={severity}",
@@ -1347,11 +1413,14 @@ class DoubaoBugAnalyzer(BugAnalyzer):
                     f"suggested_fix={suggested_fix}",
                 ]
             )
+            bug_summary = summary or title
             rec = BugRecord(
                 user_id=request.user_id,
                 submitted_at=request.submitted_at,
                 title=title,
-                detail=detail,
+                detail=self._user_ack_detail(bug_summary),
+                internal_detail=internal_detail,
+                severity=severity,
             )
             logger.info(
                 "[节点=bug_analyzer.analyze] 路径=llm_json severity=%s title=%s",
@@ -1385,7 +1454,8 @@ class JsonlBugStorage(BugStorage):
             "user_id": bug.user_id,
             "submitted_at": bug.submitted_at,
             "bug_title": bug.title,
-            "bug_detail": bug.detail,
+            "severity": bug.severity,
+            "bug_detail": bug.internal_detail if bug.internal_detail is not None else bug.detail,
             "created_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
         }
         with self._output_path.open("a", encoding="utf-8") as f:
@@ -1398,7 +1468,7 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
         self._model_name = model_name
         self._ark_api_key = os.getenv("ARK_API_KEY", "")
         self._ark_base_url = os.getenv(
-            "ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"
+            "ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/coding/v3"
         )
         self._resolved_model = os.getenv("ARK_MODEL") or self._model_name
 
@@ -1429,15 +1499,20 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
         )
         self._output_dir.mkdir(parents=True, exist_ok=True)
         fb_line = request.content.strip().split("\n")[0][:40] or "new_feature"
+        feature_name = request.content.strip().split("\n")[0]
+        user_message = _feature_not_supported_message(feature_name)
         timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
         file_name = f"feature_{timestamp}.md"
         output_path = self._output_dir / file_name
 
+        full_dialogue = request.conversation_history.strip() or "（暂无历史对话记录）"
         user_payload = (
-            "请基于以下「用户反馈上下文」撰写需求文档正文。\n\n"
+            "请基于以下「用户反馈上下文」撰写需求文档正文，必须充分参考“当前用户与客服的所有对话记录”。\n\n"
             "## 用户反馈上下文\n\n"
             f"- **user_id**: {request.user_id}\n"
             f"- **submitted_at**: {request.submitted_at}\n\n"
+            "### 当前用户与客服的所有对话记录\n\n"
+            f"{full_dialogue}\n\n"
             "### 反馈正文\n\n"
             f"{request.content.strip() or '（空）'}\n"
         )
@@ -1448,7 +1523,7 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
             )
             title = _extract_feature_doc_title(content, fb_line)
             output_path.write_text(content, encoding="utf-8")
-            doc = FeatureDoc(title=title, content=content, output_path=str(output_path))
+            doc = FeatureDoc(title=title, content=user_message, output_path=str(output_path))
             logger.warning(
                 "[节点=feature_doc_generator] 路径=fallback_no_api_key path=%s",
                 doc.output_path,
@@ -1463,7 +1538,7 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
             )
             title = _extract_feature_doc_title(content, fb_line)
             output_path.write_text(content, encoding="utf-8")
-            doc = FeatureDoc(title=title, content=content, output_path=str(output_path))
+            doc = FeatureDoc(title=title, content=user_message, output_path=str(output_path))
             return doc
 
         try:
@@ -1488,7 +1563,7 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
             )
             full_content = header + content
             output_path.write_text(full_content, encoding="utf-8")
-            doc = FeatureDoc(title=title, content=full_content, output_path=str(output_path))
+            doc = FeatureDoc(title=title, content=user_message, output_path=str(output_path))
             logger.info(
                 "[节点=feature_doc_generator] 路径=doubao_md path=%s title=%s",
                 doc.output_path,
@@ -1502,7 +1577,7 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
             )
             title = _extract_feature_doc_title(content, fb_line)
             output_path.write_text(content, encoding="utf-8")
-            doc = FeatureDoc(title=title, content=content, output_path=str(output_path))
+            doc = FeatureDoc(title=title, content=user_message, output_path=str(output_path))
             logger.warning(
                 "[节点=feature_doc_generator] 路径=exception_fallback %s path=%s",
                 type(e).__name__,
@@ -1521,7 +1596,7 @@ def default_config(project_root: Path) -> PipelineConfig:
         product_index_cache_dir=project_root / "cache" / "product_index",
         user_guide_index_cache_dir=project_root / "cache" / "user_guide",
         ollama_embedding_model="nomic-embed-text",
-        doubao_model="doubao-seed-2-0-lite-260215",
-        router_model="doubao-seed-2-0-lite-260215",
+        doubao_model="ark-code-latest",
+        router_model="ark-code-latest",
     )
 
