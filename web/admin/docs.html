@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>需求文档 · 管理后台</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="admin.css" />
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js" defer></script>
+</head>
+<body>
+  <div class="admin-bg" aria-hidden="true"></div>
+  <div class="admin-shell">
+    <nav class="admin-nav" aria-label="主导航">
+      <a class="brand" href="/admin/">管理后台</a>
+      <div class="links">
+        <a href="/admin/">首页</a>
+        <a href="/admin/bugs">Bug 列表</a>
+        <a href="/admin/docs" class="active">需求文档</a>
+        <a href="/">反馈助手 H5</a>
+      </div>
+    </nav>
+
+    <main class="admin-panel">
+      <h1>需求文档</h1>
+      <p class="lead">扫描 <code>docs/</code> 下全部 <code>.md</code> 文件：展示路径、标题（首个 <code>#</code> 标题）、修改时间与大小。点击左侧条目在右侧预览正文。</p>
+
+      <div class="toolbar">
+        <label>
+          <span class="visually-hidden">筛选</span>
+          <input type="search" id="q" placeholder="按标题或路径筛选…" autocomplete="off" />
+        </label>
+        <span class="muted" id="count"></span>
+      </div>
+
+      <div id="err" class="status-err" hidden></div>
+
+      <div class="doc-layout">
+        <div class="doc-list" id="list" role="listbox" aria-label="文档列表"></div>
+        <div class="doc-viewer" id="viewer">
+          <p class="placeholder" id="ph">请从左侧选择一篇文档。</p>
+          <article class="md-body" id="md" hidden></article>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <style>
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+  </style>
+  <script>
+    document.addEventListener("DOMContentLoaded", function () {
+      const listEl = document.getElementById("list");
+      const mdEl = document.getElementById("md");
+      const phEl = document.getElementById("ph");
+      const qEl = document.getElementById("q");
+      const countEl = document.getElementById("count");
+      const errEl = document.getElementById("err");
+
+      let items = [];
+      let activeRel = null;
+
+      function norm(s) {
+        return (s || "").toLowerCase();
+      }
+
+      function formatSize(n) {
+        if (n < 1024) return n + " B";
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+        return (n / (1024 * 1024)).toFixed(1) + " MB";
+      }
+
+      function renderList() {
+        const query = norm(qEl.value.trim());
+        const filtered = items.filter(function (it) {
+          if (!query) return true;
+          return (
+            norm(it.title).includes(query) ||
+            norm(it.rel_path).includes(query)
+          );
+        });
+        countEl.textContent =
+          filtered.length +
+          " 篇" +
+          (items.length ? "（共 " + items.length + " 篇）" : "");
+
+        listEl.replaceChildren();
+        filtered.forEach(function (it) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "doc-item" + (it.rel_path === activeRel ? " active" : "");
+          btn.setAttribute("role", "option");
+          const t = document.createElement("div");
+          t.className = "t";
+          t.textContent = it.title || it.rel_path;
+          const meta = document.createElement("div");
+          meta.className = "meta";
+          meta.textContent =
+            it.rel_path +
+            " · " +
+            formatSize(it.size_bytes) +
+            " · " +
+            (it.mtime_iso || "");
+          btn.appendChild(t);
+          btn.appendChild(meta);
+          btn.addEventListener("click", function () {
+            loadDoc(it.rel_path);
+          });
+          listEl.appendChild(btn);
+        });
+      }
+
+      function loadDoc(relPath) {
+        activeRel = relPath;
+        phEl.hidden = true;
+        mdEl.hidden = true;
+        mdEl.innerHTML = "<p>加载中…</p>";
+        mdEl.hidden = false;
+
+        renderList();
+
+        var url = "/api/admin/doc?path=" + encodeURIComponent(relPath);
+        fetch(url)
+          .then(function (r) {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.json();
+          })
+          .then(function (data) {
+            var raw = data.content || "";
+            if (typeof marked !== "undefined" && marked.parse) {
+              mdEl.innerHTML = marked.parse(raw, { mangle: false, headerIds: false });
+            } else {
+              mdEl.innerHTML = "<pre style='white-space:pre-wrap'>" + escapeHtml(raw) + "</pre>";
+            }
+            mdEl.hidden = false;
+            phEl.hidden = true;
+          })
+          .catch(function (e) {
+            mdEl.innerHTML =
+              '<p class="status-err">加载失败：' +
+              escapeHtml(e.message || String(e)) +
+              "</p>";
+            mdEl.hidden = false;
+          });
+      }
+
+      function escapeHtml(s) {
+        var d = document.createElement("div");
+        d.textContent = s;
+        return d.innerHTML;
+      }
+
+      qEl.addEventListener("input", renderList);
+
+      fetch("/api/admin/docs")
+        .then(function (r) {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        })
+        .then(function (data) {
+          items = Array.isArray(data.items) ? data.items : [];
+          renderList();
+          if (items.length && !activeRel) {
+            loadDoc(items[0].rel_path);
+          }
+        })
+        .catch(function (e) {
+          errEl.hidden = false;
+          errEl.textContent = "加载文档列表失败：" + (e.message || String(e));
+        });
+    });
+  </script>
+</body>
+</html>

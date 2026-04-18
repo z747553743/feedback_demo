@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bug 列表 · 管理后台</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="admin.css" />
+</head>
+<body>
+  <div class="admin-bg" aria-hidden="true"></div>
+  <div class="admin-shell">
+    <nav class="admin-nav" aria-label="主导航">
+      <a class="brand" href="/admin/">管理后台</a>
+      <div class="links">
+        <a href="/admin/">首页</a>
+        <a href="/admin/bugs" class="active">Bug 列表</a>
+        <a href="/admin/docs">需求文档</a>
+        <a href="/">反馈助手 H5</a>
+      </div>
+    </nav>
+
+    <main class="admin-panel">
+      <h1>Bug 列表</h1>
+      <p class="lead">数据源：<code>data/bugs_list.jsonl</code>。在下方输入关键词可过滤标题、详情或用户 ID。</p>
+
+      <div class="toolbar">
+        <label>
+          <span class="visually-hidden">搜索</span>
+          <input type="search" id="q" placeholder="搜索标题、详情、用户…" autocomplete="off" />
+        </label>
+        <span class="muted" id="count"></span>
+      </div>
+
+      <div id="err" class="status-err" hidden></div>
+
+      <div class="data-table-wrap" id="table-wrap">
+        <table class="data" id="tbl" aria-label="Bug 记录">
+          <thead>
+            <tr>
+              <th>标题</th>
+              <th>用户</th>
+              <th>提交时间</th>
+              <th>记录时间</th>
+            </tr>
+          </thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+      <div class="empty-state" id="empty" hidden>
+        <strong>暂无匹配记录</strong>
+        请调整搜索条件或确认数据文件是否存在。
+      </div>
+    </main>
+  </div>
+
+  <style>
+    .visually-hidden {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+  </style>
+  <script>
+    (function () {
+      const tbody = document.getElementById("tbody");
+      const q = document.getElementById("q");
+      const countEl = document.getElementById("count");
+      const errEl = document.getElementById("err");
+      const emptyEl = document.getElementById("empty");
+      const tableWrap = document.getElementById("table-wrap");
+
+      let all = [];
+
+      function esc(s) {
+        const d = document.createElement("div");
+        d.textContent = s == null ? "" : String(s);
+        return d.innerHTML;
+      }
+
+      function norm(s) {
+        return (s || "").toLowerCase();
+      }
+
+      function matches(row, query) {
+        if (!query) return true;
+        const hay = [
+          row.bug_title,
+          row.bug_detail,
+          row.user_id,
+          row.submitted_at,
+          row.created_at,
+        ]
+          .map(norm)
+          .join(" ");
+        return hay.includes(query);
+      }
+
+      function render() {
+        const query = norm(q.value.trim());
+        const rows = all.filter((r) => matches(r, query));
+        countEl.textContent = rows.length + " 条" + (all.length ? "（共 " + all.length + " 条）" : "");
+
+        tbody.replaceChildren();
+        if (!rows.length) {
+          emptyEl.hidden = false;
+          tableWrap.hidden = true;
+          return;
+        }
+        emptyEl.hidden = true;
+        tableWrap.hidden = false;
+
+        rows.forEach((row, idx) => {
+          const tr = document.createElement("tr");
+          tr.dataset.idx = String(idx);
+          const title = row.bug_title || "（无标题）";
+          tr.innerHTML =
+            '<td class="cell-title">' +
+            esc(title) +
+            "</td>" +
+            '<td class="mono">' +
+            esc(row.user_id || "—") +
+            "</td>" +
+            '<td class="mono">' +
+            esc(row.submitted_at || "—") +
+            "</td>" +
+            '<td class="mono">' +
+            esc(row.created_at || "—") +
+            "</td>";
+
+          const detailTr = document.createElement("tr");
+          detailTr.className = "detail-row";
+          detailTr.hidden = true;
+          const detailTd = document.createElement("td");
+          detailTd.colSpan = 4;
+          detailTd.innerHTML =
+            '<div class="detail-inner">' +
+            '<h3>详情（bug_detail）</h3>' +
+            "<pre>" +
+            esc(row.bug_detail || "") +
+            "</pre></div>";
+          detailTr.appendChild(detailTd);
+
+          tr.addEventListener("click", () => {
+            const open = detailTr.hidden;
+            tbody.querySelectorAll("tr.detail-row").forEach((r) => {
+              r.hidden = true;
+            });
+            tbody.querySelectorAll("tr:not(.detail-row)").forEach((r) => {
+              r.classList.remove("open");
+            });
+            if (open) {
+              detailTr.hidden = false;
+              tr.classList.add("open");
+            }
+          });
+
+          tbody.appendChild(tr);
+          tbody.appendChild(detailTr);
+        });
+      }
+
+      q.addEventListener("input", render);
+
+      fetch("/api/admin/bugs")
+        .then((r) => {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        })
+        .then((data) => {
+          all = Array.isArray(data.items) ? data.items : [];
+          all.reverse();
+          render();
+        })
+        .catch((e) => {
+          errEl.hidden = false;
+          errEl.textContent = "加载失败：" + (e && e.message ? e.message : String(e));
+          countEl.textContent = "";
+          emptyEl.hidden = true;
+          tableWrap.hidden = true;
+        });
+    })();
+  </script>
+</body>
+</html>

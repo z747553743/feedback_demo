@@ -1,0 +1,954 @@
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import shutil
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Sequence
+
+from llama_index.core import (
+    Settings,
+    StorageContext,
+    VectorStoreIndex,
+    load_index_from_storage,
+)
+from llama_index.core.indices.base import BaseIndex
+from llama_index.core.base.embeddings.base import BaseEmbedding
+from llama_index.core.base.llms.types import LLMMetadata, MessageRole
+from llama_index.core.bridge.pydantic import Field, PrivateAttr
+from llama_index.core.node_parser import SentenceSplitter
+from llama_index.core.prompts import PromptTemplate, PromptType
+from llama_index.core.readers.file.base import SimpleDirectoryReader
+from llama_index.core.response_synthesizers.type import ResponseMode
+from llama_index.llms.openai import OpenAI as LlamaOpenAI
+from llama_index.llms.openai.utils import openai_modelname_to_contextsize
+from ollama import Client
+from openai import OpenAI
+
+from agentic_pipeline.config import PipelineConfig
+from agentic_pipeline.interfaces import (
+    BugAnalyzer,
+    BugStorage,
+    CodeRetriever,
+    ConsultationResponder,
+    FeatureDocAgent,
+    FeedbackClassifier,
+)
+from agentic_pipeline.models import (
+    BugRecord,
+    ClassificationResult,
+    ConsultationReply,
+    FeatureDoc,
+    FeedbackRequest,
+    FeedbackType,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _log_preview(text: str, max_len: int = 200) -> str:
+    one = " ".join(text.split())
+    if len(one) <= max_len:
+        return one
+    return one[: max_len - 1] + "…"
+
+_CODE_FILE_SUFFIXES = frozenset(
+    {".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".go", ".rs", ".mod", ".sum"}
+)
+_INDEX_FINGERPRINT_FILE = "codebase_fingerprint.txt"
+# 与下方 VectorStoreIndex + SentenceSplitter 一致；写入指纹，避免切分策略变更后仍误用旧向量缓存
+_INDEX_CHUNK_SIZE = int(os.getenv("CODE_INDEX_CHUNK_SIZE", "1536"))
+_INDEX_CHUNK_OVERLAP = int(os.getenv("CODE_INDEX_CHUNK_OVERLAP", "200"))
+# 与 script.py get_or_create_index 中 vector_store_candidates 一致（优先探测）
+_LLAMA_VECTOR_STORE_CANDIDATES = (
+    "vector_store.json",
+    "default__vector_store.json",
+    "image__vector_store.json",
+)
+_LLAMA_VECTOR_STORE_SUFFIX = "vector_store.json"
+
+_SKIP_DIR_NAMES = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".idea",
+        ".mypy_cache",
+        "dist",
+        "build",
+        ".tox",
+    }
+)
+
+_BUG_ANALYSIS_TEXT_QA_TMPL = (
+    "你是资深后端/全栈工程师，根据用户反馈与检索到的代码片段做 bug 分析。\n"
+    "只输出 JSON，不要 Markdown、不要额外说明。字段含义：\n"
+    "- title：简短 bug 标题（中文，不超过 50 字）\n"
+    "- summary：问题复述与影响（中文）\n"
+    "- hypothesis：最可能原因（结合代码片段时要引用文件路径）（中文）\n"
+    "- suggested_fix：修复思路或排查步骤（中文）\n"
+    "- severity：low|medium|high 之一\n"
+    "JSON 示例："
+    '{"title":"","summary":"","hypothesis":"","suggested_fix":"","severity":"medium"}\n\n'
+    "以下为 LlamaIndex 检索到的相关代码片段：\n"
+    "---------------------\n"
+    "{context_str}\n"
+    "---------------------\n\n"
+    "用户反馈：\n{query_str}\n"
+)
+
+_FEATURE_DOC_SYSTEM_PROMPT = """你是资深产品经理兼需求分析师。根据「用户反馈上下文」产出一份可直接进入评审的需求说明文档。
+
+硬性要求：
+1. 全文使用 GitHub Flavored Markdown，结构清晰，使用中文撰写。
+2. 必须显式消化并体现上下文中的 user_id、submitted_at 与反馈正文；不得编造不存在的上线时间或承诺。
+3. 文档须包含以下章节（若某节信息不足，写「待补充」并列出需要业务方确认的点）：
+   - 文档信息（含需求标题、关联用户/提交时间摘要）
+   - 背景与问题陈述
+   - 目标与用户价值
+   - 用户画像与典型场景（可含用户故事）
+   - 需求范围（In Scope / Out of Scope）
+   - 功能需求（分条、可验收）
+   - 非功能需求与约束（性能、安全、兼容等，可写待确认）
+   - 验收标准（Given-When-Then 或检查清单）
+   - 风险与依赖
+   - 开放问题
+4. 不要输出 JSON、YAML 或 XML；不要用 HTML 标签包裹正文。
+5. 除文档内必要的行内代码或示例外，不要用 Markdown 代码围栏包裹整篇文档。"""
+
+
+def _strip_outer_markdown_fence(text: str) -> str:
+    """若模型把整篇文档包在 ``` / ```markdown 中，去掉外层围栏。"""
+    t = text.strip()
+    if not t.startswith("```"):
+        return t
+    lines = t.split("\n")
+    if not lines:
+        return t
+    lines = lines[1:]
+    while lines and lines[-1].strip() == "```":
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _extract_feature_doc_title(md: str, fallback: str) -> str:
+    for raw in md.splitlines():
+        line = raw.strip()
+        if line.startswith("# "):
+            return line[2:].strip()[:200]
+        if line.startswith("#") and len(line) > 1 and line[1] != "#":
+            return line.lstrip("#").strip()[:200]
+    one = " ".join(fallback.split())
+    return (one[:80] if one else "需求文档").strip()
+
+
+def _llama_persist_bundle_ready(cache_dir: Path) -> tuple[bool, str]:
+    """
+    与 script.py get_or_create_index 中 has_persisted_index 判定一致：
+    isdir + docstore + index_store +（候选向量文件名 或 目录内任意 *vector_store.json）。
+    返回 (是否可尝试 load_index_from_storage, 说明或已发现的向量文件名列表)。
+    """
+    persist_dir = str(cache_dir.resolve())
+    if not os.path.isdir(persist_dir):
+        return False, "persist_dir 不是目录或不存在"
+
+    docstore_path = os.path.join(persist_dir, "docstore.json")
+    index_store_path = os.path.join(persist_dir, "index_store.json")
+
+    has_vector_store = any(
+        os.path.exists(os.path.join(persist_dir, name))
+        for name in _LLAMA_VECTOR_STORE_CANDIDATES
+    )
+    if not has_vector_store:
+        try:
+            names = os.listdir(persist_dir)
+        except OSError as e:
+            return False, f"列出 persist 目录失败 {type(e).__name__}"
+        has_vector_store = any(
+            file_name.endswith(_LLAMA_VECTOR_STORE_SUFFIX) for file_name in names
+        )
+
+    has_persisted_index = (
+        os.path.exists(docstore_path)
+        and os.path.exists(index_store_path)
+        and has_vector_store
+    )
+    if not has_persisted_index:
+        missing: list[str] = []
+        if not os.path.exists(docstore_path):
+            missing.append("docstore.json")
+        if not os.path.exists(index_store_path):
+            missing.append("index_store.json")
+        if not has_vector_store:
+            missing.append(
+                "vector_store.json|default__|image__ 或目录内 *vector_store.json"
+            )
+        return False, "缺少: " + "; ".join(missing)
+
+    try:
+        names = os.listdir(persist_dir)
+    except OSError:
+        names = []
+    vs_files = sorted(
+        n for n in names if n.endswith(_LLAMA_VECTOR_STORE_SUFFIX)
+    )
+    return True, ",".join(vs_files)
+
+
+def _iter_code_files(root: Path) -> Sequence[Path]:
+    """遍历代码文件，跳过依赖与缓存目录。"""
+    out: list[Path] = []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            if any(part in _SKIP_DIR_NAMES for part in path.relative_to(root).parts):
+                continue
+        except ValueError:
+            continue
+        if path.suffix.lower() not in _CODE_FILE_SUFFIXES:
+            continue
+        out.append(path)
+    return sorted(out)
+
+
+class OllamaEmbedding(BaseEmbedding):
+    """LlamaIndex 嵌入模型：调用本机 Ollama 的 /api/embed。"""
+
+    ollama_host: str | None = Field(
+        default=None,
+        description="Ollama 服务地址；默认读取环境变量 OLLAMA_HOST，否则 http://127.0.0.1:11434",
+    )
+    _client: Any = PrivateAttr()
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        host = self.ollama_host or os.getenv("OLLAMA_HOST") or "http://127.0.0.1:11434"
+        timeout = float(os.getenv("OLLAMA_TIMEOUT", "60"))
+        self._client = Client(host=host, timeout=timeout)
+
+    def _call_embed(self, text: str) -> list[float]:
+        resp = self._client.embed(model=self.model_name, input=text)
+        if not resp.embeddings:
+            return []
+        return list(resp.embeddings[0])
+
+    def _call_embed_batch(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        resp = self._client.embed(model=self.model_name, input=texts)
+        return [list(e) for e in resp.embeddings]
+
+    def _get_query_embedding(self, query: str) -> list[float]:
+        return self._get_text_embedding(query)
+
+    async def _aget_query_embedding(self, query: str) -> list[float]:
+        return await asyncio.to_thread(self._get_query_embedding, query)
+
+    def _get_text_embedding(self, text: str) -> list[float]:
+        return self._call_embed(text)
+
+    async def _aget_text_embedding(self, text: str) -> list[float]:
+        return await asyncio.to_thread(self._get_text_embedding, text)
+
+    def _get_text_embeddings(self, texts: list[str]) -> list[list[float]]:
+        return self._call_embed_batch(texts)
+
+    async def _aget_text_embeddings(self, texts: list[str]) -> list[list[float]]:
+        return await asyncio.to_thread(self._get_text_embeddings, texts)
+
+
+class PromptClassifier(FeedbackClassifier):
+    def __init__(self, model_name: str) -> None:
+        self._model_name = model_name
+        self._ark_api_key = os.getenv("ARK_API_KEY", "ac245e61-ec79-4cfd-a31c-f52df007ecb5")
+        self._ark_base_url = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
+
+    def _keyword_fallback(self, request: FeedbackRequest) -> ClassificationResult:
+        text = request.content.lower()
+        bug_keywords = ("bug", "报错", "异常", "崩溃", "失败", "错误", "不能", "无法")
+        feature_keywords = ("建议", "希望", "新增", "feature", "需求", "优化", "增加")
+        consultation_keywords = ("怎么", "如何", "help", "教程", "使用", "why", "是什么")
+
+        if any(token in text for token in bug_keywords):
+            return ClassificationResult(
+                feedback_type=FeedbackType.BUG,
+                reason=f"fallback by keyword rules via {self._model_name}",
+            )
+        if any(token in text for token in feature_keywords):
+            return ClassificationResult(
+                feedback_type=FeedbackType.FEATURE,
+                reason=f"fallback by keyword rules via {self._model_name}",
+            )
+        if any(token in text for token in consultation_keywords):
+            return ClassificationResult(
+                feedback_type=FeedbackType.CONSULTATION,
+                reason=f"fallback by keyword rules via {self._model_name}",
+            )
+        return ClassificationResult(
+            feedback_type=FeedbackType.CONSULTATION,
+            reason=f"fallback default consultation via {self._model_name}",
+        )
+
+    def classify(self, request: FeedbackRequest) -> ClassificationResult:
+        logger.info(
+            "[节点=classifier] 输入 model=%s user_id=%s content=%s",
+            self._model_name,
+            request.user_id,
+            _log_preview(request.content),
+        )
+        if not self._ark_api_key:
+            out = self._keyword_fallback(request)
+            logger.info(
+                "[节点=classifier] 路径=keyword_fallback -> %s reason=%s",
+                out.feedback_type.value,
+                _log_preview(out.reason, 120),
+            )
+            return out
+
+        system_prompt = (
+            "你是用户反馈分流助手。请把用户反馈严格分类为以下三类之一：\n"
+            "1) consultation：产品使用咨询/求助/操作指导，目标是直接回复用户；\n"
+            "2) bug：系统异常、报错、崩溃、功能无法按预期工作，目标是转bugfix任务；\n"
+            "3) feature：新增功能、产品改进建议、需求扩展，目标是产出需求分析文档。\n\n"
+            "只输出JSON，不要输出额外文本。JSON格式：\n"
+            '{"feedback_type":"consultation|bug|feature","reason":"不超过40字中文原因"}'
+        )
+
+        try:
+            client = OpenAI(api_key=self._ark_api_key, base_url=self._ark_base_url)
+            completion = client.chat.completions.create(
+                model=self._model_name,
+                temperature=0,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": request.content},
+                ],
+                response_format={"type": "json_object"},
+            )
+            content = completion.choices[0].message.content or "{}"
+            payload = json.loads(content)
+            feedback_type_raw = str(payload.get("feedback_type", "")).strip().lower()
+            reason = str(payload.get("reason", "")).strip() or f"classified by {self._model_name}"
+
+            mapping = {
+                "consultation": FeedbackType.CONSULTATION,
+                "bug": FeedbackType.BUG,
+                "feature": FeedbackType.FEATURE,
+            }
+            feedback_type = mapping.get(feedback_type_raw)
+            if feedback_type is None:
+                out = self._keyword_fallback(request)
+                logger.info(
+                    "[节点=classifier] 路径=invalid_type_fallback -> %s",
+                    out.feedback_type.value,
+                )
+                return out
+
+            out = ClassificationResult(feedback_type=feedback_type, reason=reason)
+            logger.info(
+                "[节点=classifier] 路径=llm_json -> %s reason=%s",
+                out.feedback_type.value,
+                _log_preview(out.reason, 120),
+            )
+            return out
+        except Exception as e:
+            out = self._keyword_fallback(request)
+            logger.warning(
+                "[节点=classifier] 路径=exception_fallback %s -> %s",
+                type(e).__name__,
+                out.feedback_type.value,
+            )
+            return out
+
+
+class LlmConsultationResponder(ConsultationResponder):
+    def __init__(self, model_name: str) -> None:
+        self._model_name = model_name
+
+    def reply(self, request: FeedbackRequest) -> ConsultationReply:
+        logger.info(
+            "[节点=consultation_responder] model=%s user_id=%s content=%s",
+            self._model_name,
+            request.user_id,
+            _log_preview(request.content),
+        )
+        message = (
+            "已收到你的使用咨询。当前系统为最小可运行版本，"
+            "后续可在此接入大模型 API 输出更精准的产品使用指引。"
+        )
+        return ConsultationReply(message=message)
+
+
+class LlamaIndexCodeRetriever(CodeRetriever):
+    def __init__(
+        self,
+        codebase_path: Path,
+        embedding_model: str,
+        index_cache_dir: Path,
+    ) -> None:
+        self._codebase_path = codebase_path
+        self._embedding_model = embedding_model
+        self._index_cache_dir = index_cache_dir
+        self._vector_index: BaseIndex | None = None
+        self._index_fingerprint: str | None = None
+        self._index_ready: bool = False
+
+    def _cache_dir(self) -> Path:
+        return self._index_cache_dir
+
+    def _try_load_from_cache(self, fp: str, cache_dir: Path) -> bool:
+        """若 persist 目录完整且指纹与当前代码库/切分参数一致，则从本地加载向量索引。"""
+        ready, detail = _llama_persist_bundle_ready(cache_dir)
+        if not ready:
+            logger.info(
+                "[节点=code_retriever.init_cache] 本地缓存不完整，跳过加载 dir=%s detail=%s",
+                cache_dir,
+                detail,
+            )
+            return False
+
+        fp_path = cache_dir / _INDEX_FINGERPRINT_FILE
+        try:
+            cached_fp = fp_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            logger.info(
+                "[节点=code_retriever.init_cache] 无指纹文件，跳过加载 dir=%s",
+                cache_dir,
+            )
+            return False
+        if cached_fp != fp:
+            logger.info(
+                "[节点=code_retriever.init_cache] 指纹与当前代码库/参数不一致，跳过加载 dir=%s",
+                cache_dir,
+            )
+            return False
+
+        persist_dir = str(cache_dir.resolve())
+        logger.info(
+            "[节点=code_retriever.init_cache] 检测到持久化索引，直接加载 dir=%s vector_files=%s",
+            cache_dir,
+            detail,
+        )
+        try:
+            storage_context = StorageContext.from_defaults(persist_dir=persist_dir)
+            embed_model = OllamaEmbedding(model_name=self._embedding_model)
+            self._vector_index = load_index_from_storage(
+                storage_context,
+                embed_model=embed_model,
+            )
+            self._index_fingerprint = fp
+        except Exception as e:
+            logger.warning(
+                "[节点=code_retriever.init_cache] 从本地缓存加载索引失败 %s dir=%s",
+                type(e).__name__,
+                cache_dir,
+            )
+            self._vector_index = None
+            return False
+        return True
+
+    def _codebase_fingerprint(self) -> str:
+        lines: list[str] = []
+        try:
+            paths = _iter_code_files(self._codebase_path)
+        except OSError:
+            return ""
+        for path in paths:
+            try:
+                st = path.stat()
+                rel = path.relative_to(self._codebase_path)
+            except (OSError, ValueError):
+                continue
+            lines.append(f"{rel.as_posix()}:{st.st_mtime_ns}:{st.st_size}")
+        return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+    def _fingerprint(self) -> str:
+        # embedding + 切分参数 + 代码库内容指纹，保证与 persist 的节点/向量一致
+        return (
+            f"{self._embedding_model}:"
+            f"cs{_INDEX_CHUNK_SIZE}:ov{_INDEX_CHUNK_OVERLAP}:"
+            f"{self._codebase_fingerprint()}"
+        )
+
+    def build_index(self) -> None:
+        """首次需要时构建索引：优先从本地缓存加载；否则扫描代码库并持久化。"""
+        if self._index_ready:
+            return
+
+        fp = self._fingerprint()
+        cache_dir = self._cache_dir()
+        logger.info(
+            "[节点=code_retriever.init_cache] 开始初始化检索索引 codebase=%s cache_dir=%s "
+            "embedding=%s fp_prefix=%s",
+            self._codebase_path,
+            cache_dir,
+            self._embedding_model,
+            fp[:16] + "…" if len(fp) > 16 else fp,
+        )
+
+        if self._try_load_from_cache(fp, cache_dir):
+            self._index_ready = True
+            if self._vector_index is not None:
+                sc = self._vector_index.storage_context
+                vs_names = list(sc.vector_stores.keys())
+                try:
+                    n_docs = len(sc.docstore.docs)
+                except Exception:
+                    n_docs = -1
+                logger.info(
+                    "[节点=code_retriever.init_cache] 已从本地缓存加载向量索引 dir=%s "
+                    "vector_namespaces=%s docstore_nodes=%s",
+                    cache_dir,
+                    vs_names,
+                    n_docs,
+                )
+            else:
+                logger.info(
+                    "[节点=code_retriever.init_cache] 已从本地缓存加载向量索引 dir=%s",
+                    cache_dir,
+                )
+            return
+
+        if cache_dir.is_dir():
+            logger.info(
+                "[节点=code_retriever.init_cache] 清理旧缓存目录后全量构建 dir=%s",
+                cache_dir,
+            )
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+        self._codebase_path.mkdir(parents=True, exist_ok=True)
+
+        paths = _iter_code_files(self._codebase_path)
+        if not paths:
+            logger.info(
+                "[节点=code_retriever.init_cache] 代码库下无可用源码文件，跳过建索引 path=%s",
+                self._codebase_path,
+            )
+            self._vector_index = None
+            self._index_fingerprint = fp
+            self._index_ready = True
+            return
+
+        try:
+            reader = SimpleDirectoryReader(
+                input_files=[str(p) for p in paths],
+                filename_as_id=False,
+            )
+            documents = reader.load_data()
+        except (OSError, ValueError) as e:
+            logger.warning(
+                "[节点=code_retriever.init_cache] 读取源码失败 %s path=%s",
+                type(e).__name__,
+                self._codebase_path,
+            )
+            self._vector_index = None
+            self._index_fingerprint = fp
+            self._index_ready = True
+            return
+
+        if not documents:
+            logger.info(
+                "[节点=code_retriever.init_cache] SimpleDirectoryReader 未得到文档，跳过建索引",
+            )
+            self._vector_index = None
+            self._index_fingerprint = fp
+            self._index_ready = True
+            return
+
+        embed_model = OllamaEmbedding(model_name=self._embedding_model)
+        splitter = SentenceSplitter(
+            chunk_size=_INDEX_CHUNK_SIZE,
+            chunk_overlap=_INDEX_CHUNK_OVERLAP,
+        )
+        logger.info(
+            "[节点=code_retriever.init_cache] 全量构建向量索引 files=%d docs=%d chunk=%d overlap=%d",
+            len(paths),
+            len(documents),
+            _INDEX_CHUNK_SIZE,
+            _INDEX_CHUNK_OVERLAP,
+        )
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            self._vector_index = VectorStoreIndex.from_documents(
+                documents,
+                embed_model=embed_model,
+                transformations=[splitter],
+                show_progress=False,
+            )
+            self._vector_index.storage_context.persist(persist_dir=str(cache_dir))
+            (cache_dir / _INDEX_FINGERPRINT_FILE).write_text(fp, encoding="utf-8")
+            self._index_fingerprint = fp
+            logger.info(
+                "[节点=code_retriever.init_cache] 索引构建并持久化完成 dir=%s fp_prefix=%s",
+                cache_dir,
+                fp[:16] + "…" if len(fp) > 16 else fp,
+            )
+        except Exception as e:
+            logger.warning(
+                "[节点=code_retriever.init_cache] 构建或持久化索引失败 %s dir=%s",
+                type(e).__name__,
+                cache_dir,
+            )
+            self._vector_index = None
+            self._index_fingerprint = fp
+            if cache_dir.is_dir():
+                shutil.rmtree(cache_dir, ignore_errors=True)
+        finally:
+            self._index_ready = True
+
+    def retrieve(self, query: str, top_k: int = 5) -> Sequence[str]:
+        """向量检索相关代码片段（仅检索，不调 LLM）。"""
+        logger.info(
+            "[节点=code_retriever.retrieve] top_k=%d query=%s",
+            top_k,
+            _log_preview(query),
+        )
+        self.build_index()
+        if self._vector_index is None:
+            logger.info("[节点=code_retriever.retrieve] 无索引，返回空片段")
+            return []
+
+        try:
+            retriever = self._vector_index.as_retriever(similarity_top_k=top_k)
+            nodes = retriever.retrieve(query)
+        except Exception as e:
+            logger.warning(
+                "[节点=code_retriever.retrieve] 查询异常 %s",
+                type(e).__name__,
+            )
+            return []
+
+        snippets: list[str] = []
+        for nws in nodes:
+            node = nws.node
+            file_path = node.metadata.get("file_path", node.metadata.get("file_name", ""))
+            body = node.get_content().strip()
+            if not body:
+                continue
+            snippets.append(f"# file: {file_path}\n{body}")
+        first_file = ""
+        if nodes:
+            n0 = nodes[0].node
+            first_file = str(
+                n0.metadata.get("file_path", n0.metadata.get("file_name", ""))
+            )
+        logger.info(
+            "[节点=code_retriever.retrieve] 得到片段数=%d first_file=%s",
+            len(snippets),
+            _log_preview(first_file or "(无)", 120),
+        )
+        return snippets
+
+    def as_bug_query_engine(
+        self,
+        llm: Any,
+        text_qa_template: PromptTemplate,
+        top_k: int | None = None,
+    ) -> Any:
+        """
+        与 script.py 中 /ask 一致：index.as_query_engine + compact，一次 query 内完成检索与生成。
+        """
+        self.build_index()
+        if self._vector_index is None:
+            return None
+        k = top_k if top_k is not None else int(os.getenv("SIMILARITY_TOP_K", "5"))
+        return self._vector_index.as_query_engine(
+            llm=llm,
+            similarity_top_k=k,
+            response_mode=ResponseMode.COMPACT,
+            text_qa_template=text_qa_template,
+        )
+
+
+class VolcArkOpenAILike(LlamaOpenAI):
+    """
+    火山方舟等 OpenAI 兼容接口：官方 LlamaIndex OpenAI 包装类对「未知 model 名」会误判为非 chat、
+    且在元数据里查表失败；此处固定为 chat、关闭 function calling，并给出合理默认上下文长度。
+    （用法对齐旧版 OpenAILike + Settings.llm 的配置方式。）
+    """
+
+    @property
+    def metadata(self) -> LLMMetadata:
+        model_name = self._get_model_name()
+        try:
+            ctx = openai_modelname_to_contextsize(model_name)
+        except ValueError:
+            ctx = 131_072
+        return LLMMetadata(
+            context_window=ctx,
+            num_output=self.max_tokens or -1,
+            is_chat_model=True,
+            is_function_calling_model=False,
+            model_name=self.model,
+            system_role=MessageRole.SYSTEM,
+        )
+
+
+class DoubaoBugAnalyzer(BugAnalyzer):
+    def __init__(self, model_name: str, code_retriever: LlamaIndexCodeRetriever) -> None:
+        self._model_name = model_name
+        self._code_retriever = code_retriever
+        self._ark_api_key = os.getenv("ARK_API_KEY", "")
+        self._ark_base_url = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
+        self._llm: VolcArkOpenAILike | None = None
+        self._resolved_model = os.getenv("ARK_MODEL") or self._model_name
+        if self._ark_api_key:
+            self._llm = VolcArkOpenAILike(
+                model=self._resolved_model,
+                api_key=self._ark_api_key,
+                api_base=self._ark_base_url,
+                temperature=float(os.getenv("ARK_TEMPERATURE", "0.1")),
+                timeout=float(os.getenv("ARK_TIMEOUT", "6000")),
+            )
+            Settings.llm = self._llm
+
+    def _fallback_record(
+        self, request: FeedbackRequest, retrieved_chunk_count: int = 0
+    ) -> BugRecord:
+        short_content = request.content.strip().replace("\n", " ")
+        title = short_content[:40] if short_content else "未命名问题"
+        detail_lines = [
+            f"source_model={self._resolved_model}",
+            f"user_feedback={request.content}",
+            f"retrieved_chunks={retrieved_chunk_count}",
+        ]
+        return BugRecord(
+            user_id=request.user_id,
+            submitted_at=request.submitted_at,
+            title=title,
+            detail="\n".join(detail_lines),
+        )
+
+    def analyze(self, request: FeedbackRequest) -> BugRecord:
+        logger.info(
+            "[节点=bug_analyzer.analyze] model=%s user_id=%s feedback=%s (路径=as_query_engine 与检索一体)",
+            self._resolved_model,
+            request.user_id,
+            _log_preview(request.content),
+        )
+        if not self._ark_api_key or self._llm is None:
+            rec = self._fallback_record(request, 0)
+            logger.info(
+                "[节点=bug_analyzer.analyze] 路径=fallback_no_api title=%s",
+                _log_preview(rec.title, 80),
+            )
+            return rec
+
+        try:
+            qa_llm = self._llm.model_copy(
+                update={
+                    "additional_kwargs": {
+                        **dict(self._llm.additional_kwargs),
+                        "response_format": {"type": "json_object"},
+                    }
+                }
+            )
+            text_qa_template = PromptTemplate(
+                _BUG_ANALYSIS_TEXT_QA_TMPL,
+                prompt_type=PromptType.QUESTION_ANSWER,
+            )
+            query_engine = self._code_retriever.as_bug_query_engine(
+                llm=qa_llm,
+                text_qa_template=text_qa_template,
+            )
+            if query_engine is None:
+                rec = self._fallback_record(request, 0)
+                logger.info(
+                    "[节点=bug_analyzer.analyze] 路径=fallback_no_index title=%s",
+                    _log_preview(rec.title, 80),
+                )
+                return rec
+
+            user_query = request.content.strip() or "(空反馈)"
+            response = query_engine.query(user_query)
+            n_chunks = len(response.source_nodes or [])
+            raw = response.response or "{}"
+            payload = json.loads(raw)
+            title = str(payload.get("title", "")).strip() or self._fallback_record(
+                request, n_chunks
+            ).title
+            summary = str(payload.get("summary", "")).strip()
+            hypothesis = str(payload.get("hypothesis", "")).strip()
+            suggested_fix = str(payload.get("suggested_fix", "")).strip()
+            severity = str(payload.get("severity", "")).strip() or "medium"
+            detail = "\n".join(
+                [
+                    f"source_model={self._resolved_model}",
+                    f"severity={severity}",
+                    f"user_feedback={request.content}",
+                    f"retrieved_chunks={n_chunks}",
+                    "--- 模型分析 ---",
+                    f"summary={summary}",
+                    f"hypothesis={hypothesis}",
+                    f"suggested_fix={suggested_fix}",
+                ]
+            )
+            rec = BugRecord(
+                user_id=request.user_id,
+                submitted_at=request.submitted_at,
+                title=title,
+                detail=detail,
+            )
+            logger.info(
+                "[节点=bug_analyzer.analyze] 路径=llm_json severity=%s title=%s",
+                severity,
+                _log_preview(title, 80),
+            )
+            return rec
+        except Exception as e:
+            rec = self._fallback_record(request, 0)
+            logger.warning(
+                "[节点=bug_analyzer.analyze] 路径=exception_fallback %s title=%s",
+                type(e).__name__,
+                _log_preview(rec.title, 80),
+            )
+            return rec
+
+
+class JsonlBugStorage(BugStorage):
+    def __init__(self, output_path: Path) -> None:
+        self._output_path = output_path
+
+    def append(self, bug: BugRecord) -> None:
+        """Append bug record to jsonl file."""
+        logger.info(
+            "[节点=bug_storage.append] path=%s title=%s",
+            self._output_path,
+            _log_preview(bug.title, 80),
+        )
+        self._output_path.parent.mkdir(parents=True, exist_ok=True)
+        row = {
+            "user_id": bug.user_id,
+            "submitted_at": bug.submitted_at,
+            "bug_title": bug.title,
+            "bug_detail": bug.detail,
+            "created_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        }
+        with self._output_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+class SubAgentFeatureDocGenerator(FeatureDocAgent):
+    def __init__(self, output_dir: Path, model_name: str) -> None:
+        self._output_dir = output_dir
+        self._model_name = model_name
+        self._ark_api_key = os.getenv("ARK_API_KEY", "")
+        self._ark_base_url = os.getenv(
+            "ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"
+        )
+        self._resolved_model = os.getenv("ARK_MODEL") or self._model_name
+
+    def _fallback_doc(self, request: FeedbackRequest, note: str) -> str:
+        safe_title = request.content.strip().split("\n")[0][:40] or "new_feature"
+        return (
+            f"# Feature 需求分析草案（离线/降级）\n\n"
+            f"> {note}\n\n"
+            f"## 模型信息\n"
+            f"- configured_model={self._model_name}\n"
+            f"- resolved_model={self._resolved_model}\n\n"
+            f"## 用户反馈上下文\n"
+            f"- user_id: `{request.user_id}`\n"
+            f"- submitted_at: `{request.submitted_at}`\n\n"
+            f"### 反馈正文\n\n{request.content}\n\n"
+            f"## 建议补充\n"
+            f"- 用户价值与成功指标\n"
+            f"- 核心场景与边界\n"
+            f"- 验收标准与依赖\n"
+        )
+
+    def generate_doc(self, request: FeedbackRequest) -> FeatureDoc:
+        logger.info(
+            "[节点=feature_doc_generator] model=%s user_id=%s content=%s",
+            self._resolved_model,
+            request.user_id,
+            _log_preview(request.content),
+        )
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+        fb_line = request.content.strip().split("\n")[0][:40] or "new_feature"
+        timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        file_name = f"feature_{timestamp}.md"
+        output_path = self._output_dir / file_name
+
+        user_payload = (
+            "请基于以下「用户反馈上下文」撰写需求文档正文。\n\n"
+            "## 用户反馈上下文\n\n"
+            f"- **user_id**: {request.user_id}\n"
+            f"- **submitted_at**: {request.submitted_at}\n\n"
+            "### 反馈正文\n\n"
+            f"{request.content.strip() or '（空）'}\n"
+        )
+
+        if not self._ark_api_key:
+            content = self._fallback_doc(
+                request, "未配置 ARK_API_KEY，无法调用 Doubao；以下为占位草案。"
+            )
+            title = _extract_feature_doc_title(content, fb_line)
+            output_path.write_text(content, encoding="utf-8")
+            doc = FeatureDoc(title=title, content=content, output_path=str(output_path))
+            logger.warning(
+                "[节点=feature_doc_generator] 路径=fallback_no_api_key path=%s",
+                doc.output_path,
+            )
+            return doc
+
+        try:
+            client = OpenAI(api_key=self._ark_api_key, base_url=self._ark_base_url)
+            completion = client.chat.completions.create(
+                model=self._resolved_model,
+                temperature=float(os.getenv("ARK_FEATURE_DOC_TEMPERATURE", "0.3")),
+                messages=[
+                    {"role": "system", "content": _FEATURE_DOC_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_payload},
+                ],
+            )
+            raw = (completion.choices[0].message.content or "").strip()
+            if not raw:
+                raise ValueError("empty completion")
+            content = _strip_outer_markdown_fence(raw)
+            title = _extract_feature_doc_title(content, fb_line)
+            # 文首附可追溯元信息（不改变模型主体章节结构）
+            header = (
+                f"<!-- generated_by=doubao source_model={self._resolved_model} "
+                f"user_id={request.user_id} submitted_at={request.submitted_at} -->\n\n"
+            )
+            full_content = header + content
+            output_path.write_text(full_content, encoding="utf-8")
+            doc = FeatureDoc(title=title, content=full_content, output_path=str(output_path))
+            logger.info(
+                "[节点=feature_doc_generator] 路径=doubao_md path=%s title=%s",
+                doc.output_path,
+                _log_preview(doc.title, 80),
+            )
+            return doc
+        except Exception as e:
+            content = self._fallback_doc(
+                request,
+                f"调用 Doubao 失败（{type(e).__name__}），已降级为占位草案。",
+            )
+            title = _extract_feature_doc_title(content, fb_line)
+            output_path.write_text(content, encoding="utf-8")
+            doc = FeatureDoc(title=title, content=content, output_path=str(output_path))
+            logger.warning(
+                "[节点=feature_doc_generator] 路径=exception_fallback %s path=%s",
+                type(e).__name__,
+                doc.output_path,
+            )
+            return doc
+
+
+def default_config(project_root: Path) -> PipelineConfig:
+    return PipelineConfig(
+        codebase_path= Path("/Users/edy/GolandProjects/langchainProject"),
+        index_cache_dir=project_root / "cache" / "code_index",
+        bug_jsonl_path=project_root / "data" / "bugs_list.jsonl",
+        feature_doc_dir=project_root / "docs" / "features",
+        ollama_embedding_model="nomic-embed-text",
+        doubao_model="doubao-seed-2-0-lite-260215",
+        router_model="doubao-seed-2-0-lite-260215",
+    )
+

@@ -1,0 +1,153 @@
+import logging
+
+from agentic_pipeline.interfaces import (
+    BugAnalyzer,
+    BugStorage,
+    ConsultationResponder,
+    FeatureDocAgent,
+    FeedbackClassifier,
+)
+from agentic_pipeline.models import (
+    BugRecord,
+    ClassificationResult,
+    ConsultationReply,
+    FeatureDoc,
+    FeedbackOutcome,
+    FeedbackRequest,
+    FeedbackType,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def preview_for_log(text: str, max_len: int = 200) -> str:
+    """日志中展示的用户内容摘要（单行、截断）。"""
+    one = " ".join(text.split())
+    if len(one) <= max_len:
+        return one
+    return one[: max_len - 1] + "…"
+
+
+def configure_pipeline_logging(level: int = logging.INFO) -> None:
+    """配置流水线相关日志格式；在 CLI / Web 入口调用一次即可。"""
+    root = logging.getLogger()
+    if root.handlers:
+        return
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+class ConsultationService:
+    def __init__(self, responder: ConsultationResponder) -> None:
+        self._responder = responder
+
+    def handle(self, request: FeedbackRequest) -> ConsultationReply:
+        logger.info(
+            "[节点=consultation_service] 开始 user_id=%s submitted_at=%s content=%s",
+            request.user_id,
+            request.submitted_at,
+            preview_for_log(request.content),
+        )
+        reply = self._responder.reply(request)
+        logger.info(
+            "[节点=consultation_service] 完成 message_len=%d preview=%s",
+            len(reply.message),
+            preview_for_log(reply.message, 120),
+        )
+        return reply
+
+
+class BugfixService:
+    def __init__(
+        self,
+        analyzer: BugAnalyzer,
+        storage: BugStorage,
+    ) -> None:
+        self._analyzer = analyzer
+        self._storage = storage
+
+    def handle(self, request: FeedbackRequest) -> BugRecord:
+        logger.info(
+            "[节点=bugfix_service] 开始 user_id=%s submitted_at=%s content=%s",
+            request.user_id,
+            request.submitted_at,
+            preview_for_log(request.content),
+        )
+        bug = self._analyzer.analyze(request=request)
+        self._storage.append(bug)
+        logger.info(
+            "[节点=bugfix_service] 完成 title=%s detail_len=%d",
+            preview_for_log(bug.title, 80),
+            len(bug.detail),
+        )
+        return bug
+
+
+class FeatureService:
+    def __init__(self, feature_agent: FeatureDocAgent) -> None:
+        self._feature_agent = feature_agent
+
+    def handle(self, request: FeedbackRequest) -> FeatureDoc:
+        logger.info(
+            "[节点=feature_service] 开始 user_id=%s submitted_at=%s content=%s",
+            request.user_id,
+            request.submitted_at,
+            preview_for_log(request.content),
+        )
+        doc = self._feature_agent.generate_doc(request)
+        logger.info(
+            "[节点=feature_service] 完成 title=%s output_path=%s content_len=%d",
+            preview_for_log(doc.title, 80),
+            doc.output_path,
+            len(doc.content),
+        )
+        return doc
+
+
+class FeedbackPipeline:
+    def __init__(
+        self,
+        classifier: FeedbackClassifier,
+        consultation_service: ConsultationService,
+        bugfix_service: BugfixService,
+        feature_service: FeatureService,
+    ) -> None:
+        self._classifier = classifier
+        self._consultation_service = consultation_service
+        self._bugfix_service = bugfix_service
+        self._feature_service = feature_service
+
+    def handle_feedback(self, request: FeedbackRequest) -> FeedbackOutcome:
+        logger.info(
+            "[节点=pipeline.enter] user_id=%s submitted_at=%s content=%s",
+            request.user_id,
+            request.submitted_at,
+            preview_for_log(request.content),
+        )
+        result = self._classifier.classify(request)
+        logger.info(
+            "[节点=pipeline.classify] feedback_type=%s reason=%s",
+            result.feedback_type.value,
+            preview_for_log(result.reason, 160),
+        )
+        if result.feedback_type == FeedbackType.CONSULTATION:
+            logger.info("[节点=pipeline.branch] -> consultation")
+            reply = self._consultation_service.handle(request)
+            logger.info("[节点=pipeline.exit] outcome=consultation_reply")
+            return FeedbackOutcome(classification=result, consultation_reply=reply)
+        if result.feedback_type == FeedbackType.BUG:
+            logger.info("[节点=pipeline.branch] -> bugfix")
+            bug = self._bugfix_service.handle(request)
+            logger.info("[节点=pipeline.exit] outcome=bug_record")
+            return FeedbackOutcome(classification=result, bug_record=bug)
+        if result.feedback_type == FeedbackType.FEATURE:
+            logger.info("[节点=pipeline.branch] -> feature_doc")
+            doc = self._feature_service.handle(request)
+            logger.info("[节点=pipeline.exit] outcome=feature_doc")
+            return FeedbackOutcome(classification=result, feature_doc=doc)
+        logger.info("[节点=pipeline.exit] outcome=classification_only (unknown)")
+        return FeedbackOutcome(classification=result)
+

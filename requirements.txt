@@ -1,0 +1,7 @@
+llama-index
+llama-index-readers-file
+ollama
+openai
+pydantic
+python-dotenv
+

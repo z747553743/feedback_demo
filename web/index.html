@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>反馈助手</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500;0,9..144,600;1,9..144,500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="bg-stage" aria-hidden="true"></div>
+  <div class="app">
+    <header>
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3c5 0 9 3.5 9 8.5 0 4-3 7-7 8.5-.5.2-1.1.2-1.6 0-4-1.5-7-4.5-7-8.5C5 6.5 7 3 12 3z" />
+          <path d="M9 12h6M12 9v6" opacity="0.85" />
+        </svg>
+      </div>
+      <h1>反馈助手</h1>
+      <p>咨询 · Bug · 需求，一句话即可</p>
+      <div class="chips" aria-hidden="true">
+        <span class="chip">Consult</span>
+        <span class="chip">Bug</span>
+        <span class="chip">Feature</span>
+      </div>
+    </header>
+    <div class="panel">
+      <div class="messages" id="messages" aria-live="polite"></div>
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="描述你的问题或想法…" autocomplete="off"></textarea>
+        <button type="button" id="send">发送</button>
+      </div>
+    </div>
+  </div>
+  <script src="app.js" defer></script>
+</body>
+</html>

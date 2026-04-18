@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>管理后台 · 反馈助手</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="admin.css" />
+</head>
+<body>
+  <div class="admin-bg" aria-hidden="true"></div>
+  <div class="admin-shell">
+    <nav class="admin-nav" aria-label="主导航">
+      <a class="brand" href="/admin/">管理后台</a>
+      <div class="links">
+        <a href="/admin/" class="active">首页</a>
+        <a href="/admin/bugs">Bug 列表</a>
+        <a href="/admin/docs">需求文档</a>
+        <a href="/">反馈助手 H5</a>
+      </div>
+    </nav>
+
+    <main class="admin-panel">
+      <h1>控制台</h1>
+      <p class="lead">查看用户反馈产生的 Bug 记录与自动生成的需求说明文档。数据分别来自 <code>data/bugs_list.jsonl</code> 与 <code>docs/</code> 下的 Markdown 文件。</p>
+
+      <div class="card-grid">
+        <a class="dash-card" href="/admin/bugs">
+          <div class="icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M8 2v4" /><path d="M16 2v4" />
+              <rect x="3" y="4" width="18" height="18" rx="2" />
+              <path d="M3 10h18" />
+              <path d="M12 14v4" /><path d="M10 16h4" />
+            </svg>
+          </div>
+          <h2>Bug 列表</h2>
+          <p>按标题、用户、时间筛选，查看完整详情与原始记录字段。</p>
+        </a>
+
+        <a class="dash-card" href="/admin/docs">
+          <div class="icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <path d="M14 2v6h6" /><path d="M16 13H8" /><path d="M16 17H8" /><path d="M10 9H8" />
+            </svg>
+          </div>
+          <h2>需求文档</h2>
+          <p>浏览文档元数据，在线预览 Markdown 正文（标题取自首个一级标题）。</p>
+        </a>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
