@@ -1,13 +1,17 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
 from agentic_pipeline.models import (
     BugRecord,
     ClassificationResult,
-    ConsultationReply,
     FeatureDoc,
     FeedbackRequest,
 )
+
+if TYPE_CHECKING:
+    from agentic_pipeline.providers import LlmConsultationResponder
 
 
 class FeedbackClassifier(ABC):
@@ -18,7 +22,7 @@ class FeedbackClassifier(ABC):
 
 class ConsultationResponder(ABC):
     @abstractmethod
-    def reply(self, request: FeedbackRequest) -> ConsultationReply:
+    def reply(self, request: FeedbackRequest) -> LlmConsultationResponder.Reply:
         """Generate direct response for product consultation."""
 
 

@@ -28,6 +28,11 @@
       </div>
     </header>
     <div class="panel">
+      <div class="user-bar">
+        <label for="userId">用户 ID</label>
+        <input type="text" id="userId" maxlength="256" placeholder="区分不同用户的会话" autocomplete="username" spellcheck="false" />
+        <button type="button" id="randomUserId" class="btn-random-user" title="生成新的随机用户 ID">随机</button>
+      </div>
       <div class="messages" id="messages" aria-live="polite"></div>
       <div class="composer">
         <textarea id="input" rows="1" placeholder="描述你的问题或想法…" autocomplete="off"></textarea>

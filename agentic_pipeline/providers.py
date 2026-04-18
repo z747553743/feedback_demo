@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import json
 import logging
 import os
 import shutil
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
@@ -18,12 +21,13 @@ from llama_index.core.indices.base import BaseIndex
 from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.core.base.llms.types import LLMMetadata, MessageRole
 from llama_index.core.bridge.pydantic import Field, PrivateAttr
-from llama_index.core.node_parser import SentenceSplitter
+from llama_index.core.node_parser import CodeSplitter, SentenceSplitter
 from llama_index.core.prompts import PromptTemplate, PromptType
 from llama_index.core.readers.file.base import SimpleDirectoryReader
 from llama_index.core.response_synthesizers.type import ResponseMode
 from llama_index.llms.openai import OpenAI as LlamaOpenAI
 from llama_index.llms.openai.utils import openai_modelname_to_contextsize
+
 from ollama import Client
 from openai import OpenAI
 
@@ -39,7 +43,6 @@ from agentic_pipeline.interfaces import (
 from agentic_pipeline.models import (
     BugRecord,
     ClassificationResult,
-    ConsultationReply,
     FeatureDoc,
     FeedbackRequest,
     FeedbackType,
@@ -68,6 +71,16 @@ _LLAMA_VECTOR_STORE_CANDIDATES = (
     "image__vector_store.json",
 )
 _LLAMA_VECTOR_STORE_SUFFIX = "vector_store.json"
+_SUFFIX_TO_TREE_SITTER_LANGUAGE = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".java": "java",
+    ".go": "go",
+    ".rs": "rust",
+}
 
 _SKIP_DIR_NAMES = frozenset(
     {
@@ -265,7 +278,7 @@ class OllamaEmbedding(BaseEmbedding):
 class PromptClassifier(FeedbackClassifier):
     def __init__(self, model_name: str) -> None:
         self._model_name = model_name
-        self._ark_api_key = os.getenv("ARK_API_KEY", "ac245e61-ec79-4cfd-a31c-f52df007ecb5")
+        self._ark_api_key = os.getenv("ARK_API_KEY", "")
         self._ark_base_url = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
 
     def _keyword_fallback(self, request: FeedbackRequest) -> ClassificationResult:
@@ -296,10 +309,11 @@ class PromptClassifier(FeedbackClassifier):
 
     def classify(self, request: FeedbackRequest) -> ClassificationResult:
         logger.info(
-            "[节点=classifier] 输入 model=%s user_id=%s content=%s",
+            "[节点=classifier] 输入 model=%s user_id=%s content=%s history_len=%d",
             self._model_name,
             request.user_id,
             _log_preview(request.content),
+            len(request.conversation_history or ""),
         )
         if not self._ark_api_key:
             out = self._keyword_fallback(request)
@@ -311,13 +325,33 @@ class PromptClassifier(FeedbackClassifier):
             return out
 
         system_prompt = (
-            "你是用户反馈分流助手。请把用户反馈严格分类为以下三类之一：\n"
-            "1) consultation：产品使用咨询/求助/操作指导，目标是直接回复用户；\n"
-            "2) bug：系统异常、报错、崩溃、功能无法按预期工作，目标是转bugfix任务；\n"
-            "3) feature：新增功能、产品改进建议、需求扩展，目标是产出需求分析文档。\n\n"
-            "只输出JSON，不要输出额外文本。JSON格式：\n"
+            "你是用户反馈客服场景下的「诉求分流」助手，根据产品说明书和用户指南，采用引导式的形式与用户沟通，需结合完整对话语境回复用户并做判断。\n\n"
+            "## 工作方式\n"
+            "1. 用户可能多轮补充信息：请阅读【此前对话记录】与【本轮用户输入】，理解诉求演变；"
+            "在信息不足时，你不只负责类型判断，还应像一线客服一样通过追问澄清。\n"
+            "2. 仅当已掌握足以区分下述三类的关键信息时，才将 feedback_type 标为 bug 或 feature。\n"
+            "3. 若仍缺关键信息（例如：故障现象/复现步骤/期望能力/使用场景/与产品规格的对比未说清），"
+            "**必须**输出 feedback_type=consultation，表示暂按「产品咨询」路径处理；"
+            "reason 中写出需要用户补充的信息内容。\n"
+            "4. 信息未收集完成前，统一视为产品咨询场景，不要勉强归类为 bug/feature。\n\n"
+            "## 三类定义\n"
+            "- consultation：产品使用咨询、操作指导、概念说明；"
+            "或信息不足以定性为缺陷/需求时的**统一兜底**。\n"
+            "- bug：可判断为系统异常、报错、崩溃，或功能不符合既有规格且现象可描述。\n"
+            "- feature：可判断为明确的新增能力、改进建议、产品需求（非单纯「怎么用」）。\n\n"
+            "## 输出\n"
+            "只输出 JSON，不要其它文字。格式：\n"
             '{"feedback_type":"consultation|bug|feature","reason":"不超过40字中文原因"}'
         )
+
+        hist = (request.conversation_history or "").strip()
+        user_payload_parts: list[str] = []
+        if hist:
+            user_payload_parts.append(
+                "【此前对话记录】（按时间顺序，含用户原话与当时系统侧分类摘要）\n" + hist
+            )
+        user_payload_parts.append("【本轮用户输入】\n" + request.content.strip())
+        user_payload = "\n\n".join(user_payload_parts)
 
         try:
             client = OpenAI(api_key=self._ark_api_key, base_url=self._ark_base_url)
@@ -326,7 +360,7 @@ class PromptClassifier(FeedbackClassifier):
                 temperature=0,
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": request.content},
+                    {"role": "user", "content": user_payload},
                 ],
                 response_format={"type": "json_object"},
             )
@@ -367,21 +401,57 @@ class PromptClassifier(FeedbackClassifier):
 
 
 class LlmConsultationResponder(ConsultationResponder):
+    @dataclass(frozen=True)
+    class Reply:
+        message: str
+
     def __init__(self, model_name: str) -> None:
         self._model_name = model_name
+        self._ark_api_key = os.getenv("ARK_API_KEY", "")
+        self._ark_base_url = os.getenv(
+            "ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3"
+        )
 
-    def reply(self, request: FeedbackRequest) -> ConsultationReply:
+    def reply(self, request: FeedbackRequest) -> LlmConsultationResponder.Reply:
         logger.info(
             "[节点=consultation_responder] model=%s user_id=%s content=%s",
             self._model_name,
             request.user_id,
             _log_preview(request.content),
         )
-        message = (
-            "已收到你的使用咨询。当前系统为最小可运行版本，"
-            "后续可在此接入大模型 API 输出更精准的产品使用指引。"
+        if not self._ark_api_key:
+            return LlmConsultationResponder.Reply(
+                message="未配置 ARK_API_KEY，暂时无法生成咨询回复。"
+            )
+
+        system_prompt = (
+            "你是产品咨询助手。请直接回答用户本轮问题，"
+            "给出清晰、可执行、简洁的中文指引。"
         )
-        return ConsultationReply(message=message)
+        user_payload = request.content.strip() or "（空）"
+
+        try:
+            client = OpenAI(api_key=self._ark_api_key, base_url=self._ark_base_url)
+            completion = client.chat.completions.create(
+                model=self._model_name,
+                temperature=float(os.getenv("ARK_CONSULTATION_TEMPERATURE", "0.2")),
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_payload},
+                ],
+            )
+            message = (completion.choices[0].message.content or "").strip()
+            if not message:
+                raise ValueError("empty consultation completion")
+            return LlmConsultationResponder.Reply(message=message)
+        except Exception as e:
+            logger.warning(
+                "[节点=consultation_responder] 路径=exception_fallback %s",
+                type(e).__name__,
+            )
+            return LlmConsultationResponder.Reply(
+                message="抱歉，当前咨询回复生成失败，请稍后重试。"
+            )
 
 
 class LlamaIndexCodeRetriever(CodeRetriever):
@@ -397,6 +467,7 @@ class LlamaIndexCodeRetriever(CodeRetriever):
         self._vector_index: BaseIndex | None = None
         self._index_fingerprint: str | None = None
         self._index_ready: bool = False
+        self._splitter_cache: dict[str, Any] = {}
 
     def _cache_dir(self) -> Path:
         return self._index_cache_dir
@@ -475,6 +546,30 @@ class LlamaIndexCodeRetriever(CodeRetriever):
             f"{self._codebase_fingerprint()}"
         )
 
+    def _select_splitter(self, suffix: str) -> Any:
+        """按后缀选择 splitter，不支持或未知后缀回退到 SentenceSplitter。"""
+        key = suffix.lower().strip()
+        if key in self._splitter_cache:
+            return self._splitter_cache[key]
+
+        language = _SUFFIX_TO_TREE_SITTER_LANGUAGE.get(key)
+        if language is None:
+            splitter: Any = SentenceSplitter(
+                chunk_size=_INDEX_CHUNK_SIZE,
+                chunk_overlap=_INDEX_CHUNK_OVERLAP,
+            )
+            self._splitter_cache[key] = splitter
+            return splitter
+
+        splitter = CodeSplitter(
+            language=language,
+            chunk_lines=40,
+            chunk_lines_overlap=15,
+            max_chars=1500,
+        )
+        self._splitter_cache[key] = splitter
+        return splitter
+
     def build_index(self) -> None:
         """首次需要时构建索引：优先从本地缓存加载；否则扫描代码库并持久化。"""
         if self._index_ready:
@@ -523,21 +618,21 @@ class LlamaIndexCodeRetriever(CodeRetriever):
 
         self._codebase_path.mkdir(parents=True, exist_ok=True)
 
-        paths = _iter_code_files(self._codebase_path)
-        if not paths:
-            logger.info(
-                "[节点=code_retriever.init_cache] 代码库下无可用源码文件，跳过建索引 path=%s",
-                self._codebase_path,
-            )
-            self._vector_index = None
-            self._index_fingerprint = fp
-            self._index_ready = True
-            return
+        # paths = _iter_code_files(self._codebase_path)
+        # if not paths:
+        #     logger.info(
+        #         "[节点=code_retriever.init_cache] 代码库下无可用源码文件，跳过建索引 path=%s",
+        #         self._codebase_path,
+        #     )
+        #     self._vector_index = None
+        #     self._index_fingerprint = fp
+        #     self._index_ready = True
+        #     return
 
         try:
             reader = SimpleDirectoryReader(
-                input_files=[str(p) for p in paths],
-                filename_as_id=False,
+                input_dir=self._codebase_path,
+                recursive=True,
             )
             documents = reader.load_data()
         except (OSError, ValueError) as e:
@@ -561,32 +656,73 @@ class LlamaIndexCodeRetriever(CodeRetriever):
             return
 
         embed_model = OllamaEmbedding(model_name=self._embedding_model)
-        splitter = SentenceSplitter(
-            chunk_size=_INDEX_CHUNK_SIZE,
-            chunk_overlap=_INDEX_CHUNK_OVERLAP,
-        )
+        grouped_docs: dict[str, list[Any]] = {}
+        for doc in documents:
+            raw_path = str(
+                doc.metadata.get("file_path", doc.metadata.get("file_name", ""))
+            )
+            suffix = Path(raw_path).suffix.lower()
+            grouped_docs.setdefault(suffix, []).append(doc)
+
+        nodes: list[Any] = []
         logger.info(
-            "[节点=code_retriever.init_cache] 全量构建向量索引 files=%d docs=%d chunk=%d overlap=%d",
-            len(paths),
+            "[节点=code_retriever.init_cache] 全量构建向量索引 filepath=%s docs=%d chunk=%d overlap=%d",
+            self._codebase_path,
             len(documents),
             _INDEX_CHUNK_SIZE,
             _INDEX_CHUNK_OVERLAP,
         )
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
-            self._vector_index = VectorStoreIndex.from_documents(
-                documents,
+            for suffix, docs_batch in grouped_docs.items():
+                splitter = self._select_splitter(suffix)
+                try:
+                    nodes.extend(
+                        splitter.get_nodes_from_documents(
+                            docs_batch,
+                            show_progress=False,
+                        )
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "[节点=code_retriever.init_cache] 按后缀切分失败 %s suffix=%s docs=%d，降级为 SentenceSplitter",
+                        type(e).__name__,
+                        suffix or "(none)",
+                        len(docs_batch),
+                    )
+                    fallback_splitter = SentenceSplitter(
+                        chunk_size=_INDEX_CHUNK_SIZE,
+                        chunk_overlap=_INDEX_CHUNK_OVERLAP,
+                    )
+                    nodes.extend(
+                        fallback_splitter.get_nodes_from_documents(
+                            docs_batch,
+                            show_progress=False,
+                        )
+                    )
+
+            if not nodes:
+                logger.info(
+                    "[节点=code_retriever.init_cache] 切分后无节点，跳过建索引",
+                )
+                self._vector_index = None
+                self._index_fingerprint = fp
+                self._index_ready = True
+                return
+
+            self._vector_index = VectorStoreIndex(
+                nodes=nodes,
                 embed_model=embed_model,
-                transformations=[splitter],
                 show_progress=False,
             )
             self._vector_index.storage_context.persist(persist_dir=str(cache_dir))
             (cache_dir / _INDEX_FINGERPRINT_FILE).write_text(fp, encoding="utf-8")
             self._index_fingerprint = fp
             logger.info(
-                "[节点=code_retriever.init_cache] 索引构建并持久化完成 dir=%s fp_prefix=%s",
+                "[节点=code_retriever.init_cache] 索引构建并持久化完成 dir=%s fp_prefix=%s nodes=%d",
                 cache_dir,
                 fp[:16] + "…" if len(fp) > 16 else fp,
+                len(nodes),
             )
         except Exception as e:
             logger.warning(
@@ -943,7 +1079,7 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
 
 def default_config(project_root: Path) -> PipelineConfig:
     return PipelineConfig(
-        codebase_path= Path("/Users/edy/GolandProjects/langchainProject"),
+        codebase_path= project_root / "example_code" / "firewall",
         index_cache_dir=project_root / "cache" / "code_index",
         bug_jsonl_path=project_root / "data" / "bugs_list.jsonl",
         feature_doc_dir=project_root / "docs" / "features",

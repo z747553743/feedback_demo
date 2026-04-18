@@ -1,10 +1,12 @@
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
+from agentic_pipeline.chat_history import format_prior_turns_for_classifier
 from agentic_pipeline.models import FeedbackOutcome, FeedbackRequest
 from agentic_pipeline.services import configure_pipeline_logging
-from agentic_pipeline.web_server import run_web_server
+from agentic_pipeline.web_server import outcome_to_jsonable, run_web_server
 
 
 def _now_iso_z() -> str:
@@ -33,6 +35,7 @@ def run_cli() -> None:
     configure_pipeline_logging()
     pipeline = create_pipeline()
     user_id = "interactive-user"
+    cli_turns: list[dict[str, Any]] = []
     print("反馈助手已就绪。请输入问题或反馈（每轮一行）；空行或 quit / exit 退出。\n")
 
     while True:
@@ -50,12 +53,22 @@ def run_cli() -> None:
             print("再见。")
             return
 
+        submitted_at = _now_iso_z()
+        ctx = format_prior_turns_for_classifier(cli_turns)
         request = FeedbackRequest(
             user_id=user_id,
             content=content,
-            submitted_at=_now_iso_z(),
+            submitted_at=submitted_at,
+            conversation_history=ctx,
         )
         outcome = pipeline.handle_feedback(request)
+        cli_turns.append(
+            {
+                "user_content": content,
+                "submitted_at": submitted_at,
+                "outcome": outcome_to_jsonable(outcome),
+            }
+        )
         _print_outcome(outcome)
 
 

@@ -4,4 +4,5 @@ ollama
 openai
 pydantic
 python-dotenv
+aiohttp>=3.9
 

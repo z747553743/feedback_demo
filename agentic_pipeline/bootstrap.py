@@ -5,14 +5,12 @@ from agentic_pipeline.providers import (
     DoubaoBugAnalyzer,
     JsonlBugStorage,
     LlamaIndexCodeRetriever,
-    LlmConsultationResponder,
     PromptClassifier,
     SubAgentFeatureDocGenerator,
     default_config,
 )
 from agentic_pipeline.services import (
     BugfixService,
-    ConsultationService,
     FeatureService,
     FeedbackPipeline,
 )
@@ -25,7 +23,6 @@ def create_pipeline(project_root: Path | None = None) -> FeedbackPipeline:
     config = default_config(root)
 
     classifier = PromptClassifier(model_name=config.router_model)
-    responder = LlmConsultationResponder(model_name=config.router_model)
     retriever = LlamaIndexCodeRetriever(
         codebase_path=config.codebase_path,
         embedding_model=config.ollama_embedding_model,
@@ -50,7 +47,6 @@ def create_pipeline(project_root: Path | None = None) -> FeedbackPipeline:
 
     return FeedbackPipeline(
         classifier=classifier,
-        consultation_service=ConsultationService(responder=responder),
         bugfix_service=BugfixService(
             analyzer=analyzer,
             storage=storage,

@@ -1,19 +1,21 @@
-"""内置 HTTP 服务：提供 H5 静态页、反馈 API 与管理后台数据接口。"""
+"""内置 HTTP 服务：静态页、管理接口、WebSocket 反馈与聊天历史。"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import mimetypes
 from datetime import datetime, timezone
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import unquote
+
+from aiohttp import WSMsgType, web
 
 from agentic_pipeline.bootstrap import create_pipeline
+from agentic_pipeline.chat_history import ChatHistoryStore, format_prior_turns_for_classifier
 from agentic_pipeline.models import FeedbackOutcome, FeedbackRequest
 from agentic_pipeline.services import (
     FeedbackPipeline,
@@ -123,184 +125,241 @@ def outcome_to_jsonable(outcome: FeedbackOutcome) -> dict[str, Any]:
     return d
 
 
-def make_handler(
+def _make_app(
     web_root: Path,
     project_root: Path,
     pipeline_holder: dict[str, FeedbackPipeline | None],
     pipeline_lock: Lock,
-) -> type[BaseHTTPRequestHandler]:
-    index_path = web_root / "index.html"
+    chat_history: ChatHistoryStore,
+) -> web.Application:
     proj = project_root.resolve()
+    web_root = web_root.resolve()
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+    async def api_admin_bugs(_request: web.Request) -> web.Response:
+        items = _read_bugs_from_jsonl(proj)
+        return web.json_response({"items": items})
 
-        def log_message(self, fmt: str, *args: Any) -> None:
-            return
+    async def api_admin_docs(_request: web.Request) -> web.Response:
+        docs = _list_requirement_docs(proj)
+        return web.json_response({"items": docs})
 
-        def _send_json(self, status: int, body: dict[str, Any]) -> None:
-            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(data)
-
-        def _send_bytes(
-            self, status: int, data: bytes, content_type: str
-        ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(data)
-
-        def do_GET(self) -> None:
-            parsed = urlparse(self.path)
-            path = parsed.path or "/"
-
-            if path == "/api/admin/bugs":
-                items = _read_bugs_from_jsonl(proj)
-                self._send_json(HTTPStatus.OK, {"items": items})
-                return
-
-            if path == "/api/admin/docs":
-                docs = _list_requirement_docs(proj)
-                self._send_json(HTTPStatus.OK, {"items": docs})
-                return
-
-            if path == "/api/admin/doc":
-                qs = parse_qs(parsed.query or "")
-                rel_vals = qs.get("path") or qs.get("rel") or []
-                rel = (rel_vals[0] if rel_vals else "").strip()
-                file_path, text = _read_doc_under_docs(proj, rel)
-                if file_path is None or text is None:
-                    self._send_json(
-                        HTTPStatus.NOT_FOUND,
-                        {"error": "文档不存在或路径非法"},
-                    )
-                    return
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "path": file_path.relative_to(proj).as_posix(),
-                        "content": text,
-                    },
-                )
-                return
-
-            if path == "/":
-                if not index_path.is_file():
-                    self._send_json(
-                        HTTPStatus.NOT_FOUND,
-                        {"error": "index.html 不存在"},
-                    )
-                    return
-                raw = index_path.read_bytes()
-                self._send_bytes(HTTPStatus.OK, raw, "text/html; charset=utf-8")
-                return
-
-            admin_aliases: dict[str, str] = {
-                "/admin": "admin/index.html",
-                "/admin/": "admin/index.html",
-                "/admin/bugs": "admin/bugs.html",
-                "/admin/bugs/": "admin/bugs.html",
-                "/admin/docs": "admin/docs.html",
-                "/admin/docs/": "admin/docs.html",
+    async def api_admin_doc(request: web.Request) -> web.Response:
+        rel = (request.query.get("path") or request.query.get("rel") or "").strip()
+        file_path, text = _read_doc_under_docs(proj, rel)
+        if file_path is None or text is None:
+            return web.json_response(
+                {"error": "文档不存在或路径非法"},
+                status=HTTPStatus.NOT_FOUND,
+            )
+        return web.json_response(
+            {
+                "path": file_path.relative_to(proj).as_posix(),
+                "content": text,
             }
-            if path in admin_aliases:
-                admin_file = web_root / admin_aliases[path]
-                if admin_file.is_file():
-                    self._send_bytes(
-                        HTTPStatus.OK,
-                        admin_file.read_bytes(),
-                        "text/html; charset=utf-8",
-                    )
-                    return
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到"})
-                return
+        )
 
-            rel = path.lstrip("/")
-            candidate = (web_root / rel).resolve()
-            try:
-                candidate.relative_to(web_root.resolve())
-            except ValueError:
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "禁止访问"})
-                return
+    async def index_page(_request: web.Request) -> web.FileResponse:
+        index_path = web_root / "index.html"
+        if not index_path.is_file():
+            return web.json_response(
+                {"error": "index.html 不存在"},
+                status=HTTPStatus.NOT_FOUND,
+            )
+        return web.FileResponse(index_path)
 
-            if not candidate.is_file():
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到"})
-                return
+    def make_admin_handler(rel_path: str):
+        async def handler(_request: web.Request) -> web.Response:
+            admin_file = web_root / rel_path
+            if admin_file.is_file():
+                return web.FileResponse(admin_file)
+            return web.json_response({"error": "未找到"}, status=HTTPStatus.NOT_FOUND)
 
-            ctype, _ = mimetypes.guess_type(str(candidate))
-            if not ctype:
-                ctype = "application/octet-stream"
-            self._send_bytes(HTTPStatus.OK, candidate.read_bytes(), ctype)
+        return handler
 
-        def do_POST(self) -> None:
-            if urlparse(self.path).path != "/api/feedback":
-                self.send_error(HTTPStatus.NOT_FOUND)
-                return
+    async def api_feedback_post(request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError:
+            return web.json_response({"error": "JSON 无效"}, status=HTTPStatus.BAD_REQUEST)
 
-            length_hdr = self.headers.get("Content-Length")
-            try:
-                length = int(length_hdr) if length_hdr else 0
-            except ValueError:
-                length = 0
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
-
-            try:
-                payload = json.loads(raw_body.decode("utf-8") or "{}")
-            except json.JSONDecodeError:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"error": "JSON 无效"},
-                )
-                return
-
-            content = (payload.get("content") or "").strip()
-            if not content:
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"error": "content 不能为空"},
-                )
-                return
-
-            user_id = (payload.get("user_id") or "h5-user").strip() or "h5-user"
-            submitted_at = _now_iso_z()
-
-            logger.info(
-                "[节点=http.feedback] user_id=%s submitted_at=%s content=%s",
-                user_id,
-                submitted_at,
-                preview_for_log(content),
+        content = (payload.get("content") or "").strip()
+        if not content:
+            return web.json_response(
+                {"error": "content 不能为空"},
+                status=HTTPStatus.BAD_REQUEST,
             )
 
+        user_id = (payload.get("user_id") or "h5-user").strip() or "h5-user"
+        submitted_at = _now_iso_z()
+
+        logger.info(
+            "[节点=http.feedback] user_id=%s submitted_at=%s content=%s",
+            user_id,
+            submitted_at,
+            preview_for_log(content),
+        )
+
+        def run_pipeline() -> FeedbackOutcome:
             with pipeline_lock:
                 pl = pipeline_holder.get("pipeline")
                 if pl is None:
-                    self._send_json(
-                        HTTPStatus.INTERNAL_SERVER_ERROR,
-                        {"error": "流水线未初始化"},
-                    )
-                    return
-                outcome = pl.handle_feedback(
+                    raise RuntimeError("流水线未初始化")
+                turns = chat_history.load_turns(user_id)
+                ctx = format_prior_turns_for_classifier(turns)
+                return pl.handle_feedback(
                     FeedbackRequest(
                         user_id=user_id,
                         content=content,
                         submitted_at=submitted_at,
+                        conversation_history=ctx,
                     )
                 )
 
-            logger.info(
-                "[节点=http.feedback.done] feedback_type=%s",
-                outcome.classification.feedback_type.value,
-            )
-            self._send_json(HTTPStatus.OK, outcome_to_jsonable(outcome))
+        try:
+            outcome = await asyncio.to_thread(run_pipeline)
+        except RuntimeError as e:
+            return web.json_response({"error": str(e)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
-    return Handler
+        outcome_json = outcome_to_jsonable(outcome)
+        await asyncio.to_thread(
+            chat_history.append_turn, user_id, content, outcome_json
+        )
+
+        logger.info(
+            "[节点=http.feedback.done] feedback_type=%s",
+            outcome.classification.feedback_type.value,
+        )
+        return web.json_response(outcome_json)
+
+    async def websocket_feedback(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+
+        pl_lock = pipeline_lock
+        history_store = chat_history
+        user_id: str | None = None
+
+        async def send_json(obj: dict[str, Any]) -> None:
+            await ws.send_str(json.dumps(obj, ensure_ascii=False))
+
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        await send_json({"type": "error", "message": "JSON 无效"})
+                        continue
+
+                    mtype = (data.get("type") or "").strip()
+
+                    if mtype == "init":
+                        uid = (data.get("user_id") or "h5-user").strip() or "h5-user"
+                        user_id = uid
+                        turns = await asyncio.to_thread(history_store.load_turns, uid)
+                        await send_json({"type": "history", "turns": turns})
+                        continue
+
+                    if mtype == "message":
+                        if user_id is None:
+                            await send_json(
+                                {
+                                    "type": "error",
+                                    "message": "请先发送 init（含 user_id）",
+                                }
+                            )
+                            continue
+                        content = (data.get("content") or "").strip()
+                        if not content:
+                            await send_json(
+                                {"type": "error", "message": "content 不能为空"}
+                            )
+                            continue
+                        submitted_at = _now_iso_z()
+                        logger.info(
+                            "[节点=ws.feedback] user_id=%s submitted_at=%s content=%s",
+                            user_id,
+                            submitted_at,
+                            preview_for_log(content),
+                        )
+
+                        def run_pipeline() -> FeedbackOutcome:
+                            with pl_lock:
+                                pl = pipeline_holder.get("pipeline")
+                                if pl is None:
+                                    raise RuntimeError("流水线未初始化")
+                                turns = history_store.load_turns(user_id)
+                                ctx = format_prior_turns_for_classifier(turns)
+                                return pl.handle_feedback(
+                                    FeedbackRequest(
+                                        user_id=user_id,
+                                        content=content,
+                                        submitted_at=submitted_at,
+                                        conversation_history=ctx,
+                                    )
+                                )
+
+                        try:
+                            outcome = await asyncio.to_thread(run_pipeline)
+                        except RuntimeError as e:
+                            await send_json({"type": "error", "message": str(e)})
+                            continue
+
+                        outcome_json = outcome_to_jsonable(outcome)
+                        await asyncio.to_thread(
+                            history_store.append_turn,
+                            user_id,
+                            content,
+                            outcome_json,
+                        )
+                        logger.info(
+                            "[节点=ws.feedback.done] feedback_type=%s",
+                            outcome.classification.feedback_type.value,
+                        )
+                        await send_json({"type": "outcome", "outcome": outcome_json})
+                        continue
+
+                    await send_json(
+                        {"type": "error", "message": f"未知 type：{mtype}"}
+                    )
+
+                elif msg.type == WSMsgType.ERROR:
+                    logger.warning("[节点=ws] WebSocket 错误")
+                    break
+        finally:
+            await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/", index_page)
+    app.router.add_get("/api/admin/bugs", api_admin_bugs)
+    app.router.add_get("/api/admin/docs", api_admin_docs)
+    app.router.add_get("/api/admin/doc", api_admin_doc)
+    app.router.add_post("/api/feedback", api_feedback_post)
+    app.router.add_get("/ws", websocket_feedback)
+
+    admin_aliases: dict[str, str] = {
+        "/admin": "admin/index.html",
+        "/admin/": "admin/index.html",
+        "/admin/bugs": "admin/bugs.html",
+        "/admin/bugs/": "admin/bugs.html",
+        "/admin/docs": "admin/docs.html",
+        "/admin/docs/": "admin/docs.html",
+    }
+    for path, rel in admin_aliases.items():
+        app.router.add_get(path, make_admin_handler(rel))
+
+    app.router.add_static("/", web_root, show_index=False)
+
+    return app
+
+
+async def _run_app(host: str, port: int, app: web.Application) -> None:
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host, port)
+    await site.start()
+    await asyncio.Event().wait()
 
 
 def run_web_server(
@@ -321,12 +380,15 @@ def run_web_server(
     }
     logger.info("[节点=http.startup] 流水线就绪")
     lock = Lock()
-    handler_cls = make_handler(web_root, root, holder, lock)
-    server = ThreadingHTTPServer((host, port), handler_cls)
-    print(f"反馈助手 H5：http://{host}:{port}/  （Ctrl+C 退出）\n")
+    chat_history = ChatHistoryStore(root)
+    app = _make_app(web_root, root, holder, lock, chat_history)
+
+    print(f"反馈助手 H5：http://{host}:{port}/  WebSocket：ws://{host}:{port}/ws  （Ctrl+C 退出）\n")
+
     try:
-        server.serve_forever()
+        asyncio.run(_run_app(host, port, app))
     except KeyboardInterrupt:
         print("\n已退出。")
-    finally:
-        server.server_close()
+
+
+__all__ = ["outcome_to_jsonable", "run_web_server"]

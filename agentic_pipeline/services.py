@@ -10,12 +10,12 @@ from agentic_pipeline.interfaces import (
 from agentic_pipeline.models import (
     BugRecord,
     ClassificationResult,
-    ConsultationReply,
     FeatureDoc,
     FeedbackOutcome,
     FeedbackRequest,
     FeedbackType,
 )
+from agentic_pipeline.providers import LlmConsultationResponder
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ class ConsultationService:
     def __init__(self, responder: ConsultationResponder) -> None:
         self._responder = responder
 
-    def handle(self, request: FeedbackRequest) -> ConsultationReply:
+    def handle(self, request: FeedbackRequest) -> LlmConsultationResponder.Reply:
         logger.info(
             "[节点=consultation_service] 开始 user_id=%s submitted_at=%s content=%s",
             request.user_id,
@@ -111,12 +111,10 @@ class FeedbackPipeline:
     def __init__(
         self,
         classifier: FeedbackClassifier,
-        consultation_service: ConsultationService,
         bugfix_service: BugfixService,
         feature_service: FeatureService,
     ) -> None:
         self._classifier = classifier
-        self._consultation_service = consultation_service
         self._bugfix_service = bugfix_service
         self._feature_service = feature_service
 
@@ -134,8 +132,10 @@ class FeedbackPipeline:
             preview_for_log(result.reason, 160),
         )
         if result.feedback_type == FeedbackType.CONSULTATION:
-            logger.info("[节点=pipeline.branch] -> consultation")
-            reply = self._consultation_service.handle(request)
+            logger.info(
+                "[节点=pipeline.branch] -> consultation (reply=classifier.reason, no consultation LLM)"
+            )
+            reply = LlmConsultationResponder.Reply(message="")
             logger.info("[节点=pipeline.exit] outcome=consultation_reply")
             return FeedbackOutcome(classification=result, consultation_reply=reply)
         if result.feedback_type == FeedbackType.BUG:
