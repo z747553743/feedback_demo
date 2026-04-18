@@ -307,6 +307,7 @@
     if (ws && ws.readyState === WebSocket.OPEN) {
       return;
     }
+    suppressReconnect = false;
     sessionReady = false;
     setComposerEnabled(false);
 
@@ -342,7 +343,10 @@
 
     ws.onerror = function () {};
 
-    ws.onclose = function () {
+    ws.onclose = function (ev) {
+      if (ev.target !== ws) {
+        return;
+      }
       clearHeartbeat();
       if (suppressReconnect) {
         suppressReconnect = false;
@@ -399,7 +403,6 @@
     }
     clearMessages();
     showEmptyHint();
-    suppressReconnect = false;
     connectWs();
   }
 
