@@ -77,6 +77,33 @@ _DOC_CHUNK_SIZE = int(os.getenv("DOC_INDEX_CHUNK_SIZE", "1024"))
 _DOC_CHUNK_OVERLAP = int(os.getenv("DOC_INDEX_CHUNK_OVERLAP", "128"))
 # 反馈分类 LLM 引用产品介绍 / 用户指南向量检索条数（各取前 K）
 _CLASSIFIER_DOC_RAG_TOP_K = int(os.getenv("CLASSIFIER_DOC_RAG_TOP_K", "3"))
+# 分类器 LLM 输出 JSON 的 JSON Schema（写入 system prompt，与 response_format=json_object 一致）
+_CLASSIFIER_OUTPUT_JSON_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "FeedbackClassification",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["feedback_type", "reason"],
+    "properties": {
+        "feedback_type": {
+            "type": "string",
+            "enum": ["consultation", "bug", "feature"],
+            "description": (
+                "consultation：产品咨询或信息不足时的兜底；"
+                "bug：缺陷/异常/不符合规格；"
+                "feature：新增能力或改进需求"
+            ),
+        },
+        "reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "面向用户的说明：客服式回复、bug/需求摘要；"
+                "若为 consultation 且信息不足，写明需用户补充的要点"
+            ),
+        },
+    },
+}
 _SUFFIX_TO_TREE_SITTER_LANGUAGE = {
     ".py": "python",
     ".ts": "typescript",
@@ -498,11 +525,22 @@ def _retrieve_markdown_index_chunks(
     log_label: str,
 ) -> list[tuple[float | None, str]]:
     """从产品/用户指南向量索引检索片段，返回 (score, text) 列表（已按相关度排序）。"""
-    if index is None or not query.strip():
+    q = query.strip()
+    if index is None:
+        logger.debug(
+            "[节点=classifier.doc_rag] label=%s skipped reason=no_index",
+            log_label,
+        )
+        return []
+    if not q:
+        logger.debug(
+            "[节点=classifier.doc_rag] label=%s skipped reason=empty_query",
+            log_label,
+        )
         return []
     try:
         retriever = index.as_retriever(similarity_top_k=top_k)
-        nodes = retriever.retrieve(query.strip())
+        nodes = retriever.retrieve(q)
     except Exception as e:
         logger.warning(
             "[节点=classifier.doc_rag] 检索失败 label=%s %s",
@@ -522,6 +560,22 @@ def _retrieve_markdown_index_chunks(
         else:
             score = None
         out.append((score, body))
+    logger.info(
+        "[节点=classifier.doc_rag] label=%s query_preview=%s chunk_count=%d top_k=%d",
+        log_label,
+        _log_preview(q, 160),
+        len(out),
+        top_k,
+    )
+    for rank, (sc, text) in enumerate(out, start=1):
+        sc_s = f"{sc:.4f}" if sc is not None else "n/a"
+        logger.info(
+            "[节点=classifier.doc_rag] label=%s rank=%d score=%s text_preview=%s",
+            log_label,
+            rank,
+            sc_s,
+            _log_preview(text, 500),
+        )
     return out
 
 
@@ -646,8 +700,9 @@ class PromptClassifier(FeedbackClassifier):
             "- bug：可判断为系统异常、报错、崩溃，或功能不符合既有规格且现象可描述。\n"
             "- feature：可判断为明确的新增能力、改进建议、产品需求（非单纯「怎么用」）。\n\n"
             "## 输出\n"
-            "只输出 JSON，不要其它文字。格式：\n"
-            '{"feedback_type":"consultation|bug|feature","reason":"不超过40字中文原因"}'
+            "只输出一个 JSON 对象，不要其它文字、不要 Markdown 代码块。"
+            "该对象必须满足下列 JSON Schema（字段含义以 schema 内 description 为准）：\n"
+            + json.dumps(_CLASSIFIER_OUTPUT_JSON_SCHEMA, ensure_ascii=False, indent=2)
         )
 
         hist = (request.conversation_history or "").strip()
@@ -660,13 +715,16 @@ class PromptClassifier(FeedbackClassifier):
         user_payload = "\n\n".join(user_payload_parts)
 
         ref_docs = _format_classifier_reference_docs(
-            retrieval_query=user_payload,
+            retrieval_query=request.content.strip(),
             doc_libraries=self._doc_libraries,
             top_k=_CLASSIFIER_DOC_RAG_TOP_K,
         )
         if ref_docs:
-            user_payload = ref_docs + "\n\n---\n\n" + user_payload
-
+            user_payload = "【参考文档】\n" + ref_docs + "\n\n---\n\n" + user_payload
+        logger.info(
+            "[节点=classifier] user_payload -> %s",
+            user_payload,
+        )
         try:
             client = OpenAI(api_key=self._ark_api_key, base_url=self._ark_base_url)
             completion = client.chat.completions.create(
