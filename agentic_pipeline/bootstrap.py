@@ -47,6 +47,7 @@ def create_pipeline(project_root: Path | None = None) -> FeedbackPipeline:
     feature_agent = SubAgentFeatureDocGenerator(
         output_dir=config.feature_doc_dir,
         model_name=config.doubao_model,
+        doc_libraries=doc_libraries,
     )
 
     logger.info(

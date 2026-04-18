@@ -16,15 +16,17 @@ def _now_iso_z() -> str:
 def _print_outcome(outcome: FeedbackOutcome) -> None:
     c = outcome.classification
     label = c.feedback_type.value
+    if outcome.feature_doc:
+        d = outcome.feature_doc
+        print(f"\n助手：{d.content or '您说的功能《新产品功能需求》已记录，我们会尽快提上日程，敬请期待！'}")
+        print()
+        return
     print(f"\n助手：【{label}】{c.reason}")
     if outcome.consultation_reply:
         print(outcome.consultation_reply.message)
     if outcome.bug_record:
         b = outcome.bug_record
         print(b.detail)
-    if outcome.feature_doc:
-        d = outcome.feature_doc
-        print(d.content or "您说的功能《新产品功能需求》目前系统还不支持，我们会尽快提上日程，敬请期待！")
     print()
 
 

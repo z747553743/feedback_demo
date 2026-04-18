@@ -240,7 +240,8 @@ _FEATURE_DOC_SYSTEM_PROMPT = """你是资深产品经理兼需求分析师。根
    - 开放问题
 4. 文档首段标题名字为需求标题
 5. 不要输出 JSON、YAML 或 XML；不要用 HTML 标签包裹正文。
-6. 除文档内必要的行内代码或示例外，不要用 Markdown 代码围栏包裹整篇文档。"""
+6. 除文档内必要的行内代码或示例外，不要用 Markdown 代码围栏包裹整篇文档。
+7. 若上下文中提供「参考文档-产品介绍」「参考文档-用户指南」检索片段，应据此对齐需求表述与现有产品能力/口径；与文档冲突处勿臆断，标为待确认或开放问题。"""
 
 
 def _strip_outer_markdown_fence(text: str) -> str:
@@ -785,7 +786,7 @@ reason 中写出需要用户补充的信息内容。
 
 - bug：用户反馈的内容可判断为功能不可用、系统异常、报错、崩溃，或功能不符合描述中的其中一种问题。需要收集用户反馈的具体功能以及问题现象，收集完整后即可完成判断。
 
-- feature：不在产品介绍和用户指南信息中，可判断为明确的新增能力、改进建议、产品需求（非单纯「怎么用」）。
+- feature：用户的诉求未能在产品介绍和用户指南中找到，可判断为明确的新增能力、改进建议、产品需求（非单纯「怎么用」）。需要收集用户具体的诉求，以及期望达成的效果后即可完成判断。
 
 
 ## 输出
@@ -1473,9 +1474,15 @@ class JsonlBugStorage(BugStorage):
 
 
 class SubAgentFeatureDocGenerator(FeatureDocAgent):
-    def __init__(self, output_dir: Path, model_name: str) -> None:
+    def __init__(
+        self,
+        output_dir: Path,
+        model_name: str,
+        doc_libraries: FirewallDocLibraries | None = None,
+    ) -> None:
         self._output_dir = output_dir
         self._model_name = model_name
+        self._doc_libraries = doc_libraries
         self._ark_api_key = os.getenv("ARK_API_KEY", "")
         self._ark_base_url = os.getenv(
             "ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/coding/v3"
@@ -1516,7 +1523,20 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
         output_path = self._output_dir / file_name
 
         full_dialogue = request.conversation_history.strip() or "（暂无历史对话记录）"
-        user_payload = (
+        retrieval_query = "\n\n".join(
+            p
+            for p in (
+                (request.conversation_history or "").strip(),
+                (request.content or "").strip(),
+            )
+            if p
+        )
+        ref_docs = _format_classifier_reference_docs(
+            retrieval_query=retrieval_query,
+            doc_libraries=self._doc_libraries,
+            top_k=_CLASSIFIER_DOC_RAG_TOP_K,
+        )
+        user_body = (
             "请基于以下「用户反馈上下文」撰写需求文档正文，必须充分参考“当前用户与客服的所有对话记录”。\n\n"
             "## 用户反馈上下文\n\n"
             f"- **user_id**: {request.user_id}\n"
@@ -1526,6 +1546,15 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
             "### 反馈正文\n\n"
             f"{request.content.strip() or '（空）'}\n"
         )
+        if ref_docs:
+            user_payload = (
+                "【参考文档】（产品介绍与用户指南向量检索片段，供对齐产品事实与操作口径）\n"
+                + ref_docs
+                + "\n\n---\n\n"
+                + user_body
+            )
+        else:
+            user_payload = user_body
 
         if not self._ark_api_key:
             content = self._fallback_doc(

@@ -129,9 +129,10 @@ def outcome_to_jsonable(
         }
     if outcome.feature_doc:
         fd = outcome.feature_doc
-        d["feature_doc"] = {
-            "message": fd.content,
-        }
+        user_ack = fd.content
+        d["feature_doc"] = {"message": user_ack}
+        # 需求分支不向客户端暴露分类器 reason，与生成需求正文（仅存盘）隔离
+        d["reason"] = user_ack
     return d
 
 

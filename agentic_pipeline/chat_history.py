@@ -100,7 +100,7 @@ def format_prior_turns_for_classifier(
             summary = str(br.get("title") or "").strip()
         fd = outcome.get("feature_doc")
         if isinstance(fd, dict) and not summary:
-            summary = str(fd.get("title") or "").strip()
+            summary = str(fd.get("message") or fd.get("title") or "").strip()
         if len(summary) > 400:
             summary = summary[:399] + "…"
         line = (

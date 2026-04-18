@@ -98,7 +98,10 @@
       const d = data.feature_doc;
       body +=
         '<div class="bubble">' +
-        escapeHtml(d.message || data.reason || "") +
+        escapeHtml(
+          d.message ||
+            "您说的功能《新产品功能需求》已记录到系统，我们会尽快提上日程，敬请期待！"
+        ) +
         "</div><div class=\"meta\">助手</div>";
       return body;
     }
