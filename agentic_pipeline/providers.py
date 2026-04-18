@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import shutil
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -50,6 +52,42 @@ from agentic_pipeline.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 全局大模型调用排队：默认 2 QPS；排队（含等待前置槽位）总超时默认 20s
+_ARK_LLM_QPS = float(os.getenv("ARK_LLM_QPS", "2"))
+_ARK_LLM_QUEUE_TIMEOUT_S = float(os.getenv("ARK_LLM_QUEUE_TIMEOUT_S", "20"))
+
+
+class _GlobalLlmRateLimiter:
+    """线程安全的全局速率限制：按「启动间隔」将请求均匀到不超过 qps。"""
+
+    def __init__(self, qps: float, queue_timeout_s: float) -> None:
+        self._interval = (1.0 / qps) if qps > 0 else 0.0
+        self._queue_timeout_s = queue_timeout_s
+        self._lock = threading.Lock()
+        self._next_slot_monotonic = 0.0
+
+    def acquire(self, timeout_s: float | None = None) -> bool:
+        """获得一次调用许可前阻塞等待；若在 timeout 内无法排到队则返回 False。"""
+        if self._interval <= 0:
+            return True
+        limit = self._queue_timeout_s if timeout_s is None else timeout_s
+        deadline = time.monotonic() + limit
+        with self._lock:
+            now = time.monotonic()
+            start = max(self._next_slot_monotonic, now)
+            if start > deadline:
+                return False
+            self._next_slot_monotonic = start + self._interval
+            sleep_s = start - now
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        return True
+
+
+_llm_rate_limiter = _GlobalLlmRateLimiter(_ARK_LLM_QPS, _ARK_LLM_QUEUE_TIMEOUT_S)
+
+_LLM_QUEUE_FAIL_USER_MSG = "大模型遇到了问题，请稍后再试。"
 
 
 def _log_preview(text: str, max_len: int = 200) -> str:
@@ -725,6 +763,12 @@ class PromptClassifier(FeedbackClassifier):
             "[节点=classifier] user_payload -> %s",
             user_payload,
         )
+        if not _llm_rate_limiter.acquire():
+            logger.warning("[节点=classifier] 路径=llm_queue_timeout")
+            return ClassificationResult(
+                feedback_type=FeedbackType.CONSULTATION,
+                reason=_LLM_QUEUE_FAIL_USER_MSG,
+            )
         try:
             client = OpenAI(api_key=self._ark_api_key, base_url=self._ark_base_url)
             completion = client.chat.completions.create(
@@ -802,6 +846,9 @@ class LlmConsultationResponder(ConsultationResponder):
         )
         user_payload = request.content.strip() or "（空）"
 
+        if not _llm_rate_limiter.acquire():
+            logger.warning("[节点=consultation_responder] 路径=llm_queue_timeout")
+            return LlmConsultationResponder.Reply(message=_LLM_QUEUE_FAIL_USER_MSG)
         try:
             client = OpenAI(api_key=self._ark_api_key, base_url=self._ark_base_url)
             completion = client.chat.completions.create(
@@ -1273,6 +1320,10 @@ class DoubaoBugAnalyzer(BugAnalyzer):
                 return rec
 
             user_query = request.content.strip() or "(空反馈)"
+            if not _llm_rate_limiter.acquire():
+                logger.warning("[节点=bug_analyzer.analyze] 路径=llm_queue_timeout")
+                rec = self._fallback_record(request, 0)
+                return rec
             response = query_engine.query(user_query)
             n_chunks = len(response.source_nodes or [])
             raw = response.response or "{}"
@@ -1402,6 +1453,17 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
                 "[节点=feature_doc_generator] 路径=fallback_no_api_key path=%s",
                 doc.output_path,
             )
+            return doc
+
+        if not _llm_rate_limiter.acquire():
+            logger.warning("[节点=feature_doc_generator] 路径=llm_queue_timeout")
+            content = self._fallback_doc(
+                request,
+                "大模型调用排队超过时限，请稍后再试。（已生成占位草案）",
+            )
+            title = _extract_feature_doc_title(content, fb_line)
+            output_path.write_text(content, encoding="utf-8")
+            doc = FeatureDoc(title=title, content=content, output_path=str(output_path))
             return doc
 
         try:
