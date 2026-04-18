@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from llama_index.core import (
+    Document,
     Settings,
     StorageContext,
     VectorStoreIndex,
@@ -71,6 +72,11 @@ _LLAMA_VECTOR_STORE_CANDIDATES = (
     "image__vector_store.json",
 )
 _LLAMA_VECTOR_STORE_SUFFIX = "vector_store.json"
+_DOC_INDEX_FINGERPRINT_FILE = "doc_source_fingerprint.txt"
+_DOC_CHUNK_SIZE = int(os.getenv("DOC_INDEX_CHUNK_SIZE", "1024"))
+_DOC_CHUNK_OVERLAP = int(os.getenv("DOC_INDEX_CHUNK_OVERLAP", "128"))
+# 反馈分类 LLM 引用产品介绍 / 用户指南向量检索条数（各取前 K）
+_CLASSIFIER_DOC_RAG_TOP_K = int(os.getenv("CLASSIFIER_DOC_RAG_TOP_K", "3"))
 _SUFFIX_TO_TREE_SITTER_LANGUAGE = {
     ".py": "python",
     ".ts": "typescript",
@@ -212,6 +218,216 @@ def _llama_persist_bundle_ready(cache_dir: Path) -> tuple[bool, str]:
     return True, ",".join(vs_files)
 
 
+@dataclass
+class FirewallDocLibraries:
+    """产品介绍与用户指南两套向量索引；源 .md 仅只读加载，持久化只写入 cache 目录。
+
+    默认 None 表示尚未构建或加载失败；正常启动应由 build_firewall_doc_libraries 填入实例。
+    """
+
+    product_index: BaseIndex | None = None
+    user_guide_index: BaseIndex | None = None
+
+
+def _single_markdown_source_fingerprint(path: Path) -> str:
+    if not path.is_file():
+        return "missing"
+    st = path.stat()
+    return f"{path.name}:{st.st_mtime_ns}:{st.st_size}"
+
+
+def _doc_vector_fingerprint(embedding_model: str, source_path: Path) -> str:
+    return (
+        f"{embedding_model}:"
+        f"cs{_DOC_CHUNK_SIZE}:ov{_DOC_CHUNK_OVERLAP}:"
+        f"{_single_markdown_source_fingerprint(source_path)}"
+    )
+
+
+def _try_load_doc_index_from_cache(
+    cache_dir: Path,
+    expected_fp: str,
+    embedding_model: str,
+    log_label: str,
+) -> BaseIndex | None:
+    ready, detail = _llama_persist_bundle_ready(cache_dir)
+    if not ready:
+        logger.info(
+            "[节点=doc_index.%s] 本地缓存不完整，将尝试从 Markdown 只读构建 dir=%s detail=%s",
+            log_label,
+            cache_dir,
+            detail,
+        )
+        return None
+    fp_path = cache_dir / _DOC_INDEX_FINGERPRINT_FILE
+    try:
+        cached_fp = fp_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        logger.info(
+            "[节点=doc_index.%s] 无指纹文件，将尝试从 Markdown 只读构建 dir=%s",
+            log_label,
+            cache_dir,
+        )
+        return None
+    if cached_fp != expected_fp:
+        logger.info(
+            "[节点=doc_index.%s] 指纹与当前源文件/参数不一致，将重建 dir=%s",
+            log_label,
+            cache_dir,
+        )
+        return None
+    persist_dir = str(cache_dir.resolve())
+    logger.info(
+        "[节点=doc_index.%s] 从缓存加载索引（不读取源 Markdown）dir=%s vectors=%s",
+        log_label,
+        cache_dir,
+        detail,
+    )
+    try:
+        storage_context = StorageContext.from_defaults(persist_dir=persist_dir)
+        embed_model = OllamaEmbedding(model_name=embedding_model)
+        return load_index_from_storage(storage_context, embed_model=embed_model)
+    except Exception as e:
+        logger.warning(
+            "[节点=doc_index.%s] 从缓存加载失败 %s dir=%s",
+            log_label,
+            type(e).__name__,
+            cache_dir,
+        )
+        return None
+
+
+def _build_doc_index_from_markdown_readonly(
+    source_md: Path,
+    cache_dir: Path,
+    embedding_model: str,
+    fp: str,
+    log_label: str,
+) -> BaseIndex | None:
+    """仅读取 source_md 内容建索引；不向源文件写入任何内容。"""
+    if not source_md.is_file():
+        logger.warning(
+            "[节点=doc_index.%s] 源 Markdown 不存在，跳过建索引 path=%s",
+            log_label,
+            source_md,
+        )
+        return None
+    if cache_dir.is_dir():
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    try:
+        text = source_md.read_text(encoding="utf-8")
+    except OSError as e:
+        logger.warning(
+            "[节点=doc_index.%s] 读取 Markdown 失败 %s path=%s",
+            log_label,
+            type(e).__name__,
+            source_md,
+        )
+        return None
+    documents = [
+        Document(
+            text=text,
+            metadata={"file_path": str(source_md.resolve())},
+        )
+    ]
+    splitter = SentenceSplitter(
+        chunk_size=_DOC_CHUNK_SIZE,
+        chunk_overlap=_DOC_CHUNK_OVERLAP,
+    )
+    nodes = splitter.get_nodes_from_documents(documents, show_progress=False)
+    if not nodes:
+        logger.warning(
+            "[节点=doc_index.%s] 切分后无节点 path=%s",
+            log_label,
+            source_md,
+        )
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    embed_model = OllamaEmbedding(model_name=embedding_model)
+    index = VectorStoreIndex(
+        nodes=nodes,
+        embed_model=embed_model,
+        show_progress=False,
+    )
+    index.storage_context.persist(persist_dir=str(cache_dir.resolve()))
+    (cache_dir / _DOC_INDEX_FINGERPRINT_FILE).write_text(fp, encoding="utf-8")
+    logger.info(
+        "[节点=doc_index.%s] 索引已构建并持久化（源文件未修改）dir=%s nodes=%d",
+        log_label,
+        cache_dir,
+        len(nodes),
+    )
+    return index
+
+
+def ensure_markdown_vector_index(
+    *,
+    source_md: Path,
+    cache_dir: Path,
+    embedding_model: str,
+    log_label: str,
+) -> BaseIndex | None:
+    """缓存完整且指纹一致时仅从磁盘加载；否则只读 source_md 后重建并写入 cache_dir。"""
+    fp = _doc_vector_fingerprint(embedding_model, source_md)
+    loaded = _try_load_doc_index_from_cache(
+        cache_dir, fp, embedding_model, log_label
+    )
+    if loaded is not None:
+        return loaded
+    return _build_doc_index_from_markdown_readonly(
+        source_md, cache_dir, embedding_model, fp, log_label
+    )
+
+
+def build_firewall_doc_libraries(config: PipelineConfig) -> FirewallDocLibraries:
+    """加载 example_code 下两份说明文档的向量库；不创建、不修改源 .md 文件。"""
+    intro = config.example_code_dir / "firewall_introduction.md"
+    guide = config.example_code_dir / "firewall_user_guide.md"
+
+    def _load_one(
+        source_md: Path, cache_dir: Path, log_label: str
+    ) -> BaseIndex | None:
+        try:
+            idx = ensure_markdown_vector_index(
+                source_md=source_md,
+                cache_dir=cache_dir,
+                embedding_model=config.ollama_embedding_model,
+                log_label=log_label,
+            )
+        except Exception as e:
+            logger.warning(
+                "[节点=firewall_doc_libs.%s] 文档库加载异常 %s: %s path=%s cache=%s",
+                log_label,
+                type(e).__name__,
+                e,
+                source_md,
+                cache_dir,
+            )
+            return None
+        if idx is not None:
+            logger.info(
+                "[节点=firewall_doc_libs.%s] 文档库加载完成 path=%s cache=%s",
+                log_label,
+                source_md,
+                cache_dir,
+            )
+        else:
+            logger.warning(
+                "[节点=firewall_doc_libs.%s] 文档库加载失败 path=%s cache=%s",
+                log_label,
+                source_md,
+                cache_dir,
+            )
+        return idx
+
+    product = _load_one(intro, config.product_index_cache_dir, "product_intro")
+    user_guide = _load_one(guide, config.user_guide_index_cache_dir, "user_guide")
+    return FirewallDocLibraries(
+        product_index=product,
+        user_guide_index=user_guide,
+    )
+
+
 def _iter_code_files(root: Path) -> Sequence[Path]:
     """遍历代码文件，跳过依赖与缓存目录。"""
     out: list[Path] = []
@@ -275,9 +491,98 @@ class OllamaEmbedding(BaseEmbedding):
         return await asyncio.to_thread(self._get_text_embeddings, texts)
 
 
+def _retrieve_markdown_index_chunks(
+    index: BaseIndex | None,
+    query: str,
+    top_k: int,
+    log_label: str,
+) -> list[tuple[float | None, str]]:
+    """从产品/用户指南向量索引检索片段，返回 (score, text) 列表（已按相关度排序）。"""
+    if index is None or not query.strip():
+        return []
+    try:
+        retriever = index.as_retriever(similarity_top_k=top_k)
+        nodes = retriever.retrieve(query.strip())
+    except Exception as e:
+        logger.warning(
+            "[节点=classifier.doc_rag] 检索失败 label=%s %s",
+            log_label,
+            type(e).__name__,
+        )
+        return []
+    out: list[tuple[float | None, str]] = []
+    for nws in nodes:
+        body = nws.node.get_content().strip()
+        if not body:
+            continue
+        raw_score = getattr(nws, "score", None)
+        score: float | None
+        if isinstance(raw_score, (int, float)):
+            score = float(raw_score)
+        else:
+            score = None
+        out.append((score, body))
+    return out
+
+
+def _format_classifier_reference_docs(
+    *,
+    retrieval_query: str,
+    doc_libraries: FirewallDocLibraries | None,
+    top_k: int,
+) -> str:
+    """拼接分类用参考文档块（产品介绍 + 用户指南各 top_k 条）。"""
+    if doc_libraries is None:
+        return ""
+    sections: list[str] = []
+
+    product_hits = _retrieve_markdown_index_chunks(
+        doc_libraries.product_index,
+        retrieval_query,
+        top_k,
+        "product_intro",
+    )
+    if product_hits:
+        lines = [
+            f"【参考文档-产品介绍】向量检索相关度前 {len(product_hits)} 条（已按相关度排序）"
+        ]
+        for i, (sc, text) in enumerate(product_hits, start=1):
+            head = f"[{i}]"
+            if sc is not None:
+                head += f" score={sc:.4f}"
+            lines.append(f"{head}\n{text}")
+        sections.append("\n".join(lines))
+
+    guide_hits = _retrieve_markdown_index_chunks(
+        doc_libraries.user_guide_index,
+        retrieval_query,
+        top_k,
+        "user_guide",
+    )
+    if guide_hits:
+        lines = [
+            f"【参考文档-用户指南】向量检索相关度前 {len(guide_hits)} 条（已按相关度排序）"
+        ]
+        for i, (sc, text) in enumerate(guide_hits, start=1):
+            head = f"[{i}]"
+            if sc is not None:
+                head += f" score={sc:.4f}"
+            lines.append(f"{head}\n{text}")
+        sections.append("\n".join(lines))
+
+    if not sections:
+        return ""
+    return "\n\n".join(sections)
+
+
 class PromptClassifier(FeedbackClassifier):
-    def __init__(self, model_name: str) -> None:
+    def __init__(
+        self,
+        model_name: str,
+        doc_libraries: FirewallDocLibraries | None = None,
+    ) -> None:
         self._model_name = model_name
+        self._doc_libraries = doc_libraries
         self._ark_api_key = os.getenv("ARK_API_KEY", "")
         self._ark_base_url = os.getenv("ARK_BASE_URL", "https://ark.cn-beijing.volces.com/api/v3")
 
@@ -325,7 +630,8 @@ class PromptClassifier(FeedbackClassifier):
             return out
 
         system_prompt = (
-            "你是用户反馈客服场景下的「诉求分流」助手，根据产品说明书和用户指南，采用引导式的形式与用户沟通，需结合完整对话语境回复用户并做判断。\n\n"
+            "你是用户反馈客服场景下的「诉求分流」助手，根据用户消息中的【参考文档-产品介绍】【参考文档-用户指南】（若有）与完整对话语境做判断，"
+            "采用引导式沟通；请优先用参考文档中的产品事实辅助区分咨询/缺陷/需求。\n\n"
             "## 工作方式\n"
             "1. 用户可能多轮补充信息：请阅读【此前对话记录】与【本轮用户输入】，理解诉求演变；"
             "在信息不足时，你不只负责类型判断，还应像一线客服一样通过追问澄清。\n"
@@ -352,6 +658,14 @@ class PromptClassifier(FeedbackClassifier):
             )
         user_payload_parts.append("【本轮用户输入】\n" + request.content.strip())
         user_payload = "\n\n".join(user_payload_parts)
+
+        ref_docs = _format_classifier_reference_docs(
+            retrieval_query=user_payload,
+            doc_libraries=self._doc_libraries,
+            top_k=_CLASSIFIER_DOC_RAG_TOP_K,
+        )
+        if ref_docs:
+            user_payload = ref_docs + "\n\n---\n\n" + user_payload
 
         try:
             client = OpenAI(api_key=self._ark_api_key, base_url=self._ark_base_url)
@@ -1079,10 +1393,13 @@ class SubAgentFeatureDocGenerator(FeatureDocAgent):
 
 def default_config(project_root: Path) -> PipelineConfig:
     return PipelineConfig(
-        codebase_path= project_root / "example_code" / "firewall",
+        codebase_path=project_root / "example_code" / "firewall",
         index_cache_dir=project_root / "cache" / "code_index",
         bug_jsonl_path=project_root / "data" / "bugs_list.jsonl",
         feature_doc_dir=project_root / "docs" / "features",
+        example_code_dir=project_root / "example_code",
+        product_index_cache_dir=project_root / "cache" / "product_index",
+        user_guide_index_cache_dir=project_root / "cache" / "user_guide",
         ollama_embedding_model="nomic-embed-text",
         doubao_model="doubao-seed-2-0-lite-260215",
         router_model="doubao-seed-2-0-lite-260215",

@@ -7,6 +7,7 @@ from agentic_pipeline.providers import (
     LlamaIndexCodeRetriever,
     PromptClassifier,
     SubAgentFeatureDocGenerator,
+    build_firewall_doc_libraries,
     default_config,
 )
 from agentic_pipeline.services import (
@@ -22,7 +23,16 @@ def create_pipeline(project_root: Path | None = None) -> FeedbackPipeline:
     root = project_root or Path.cwd()
     config = default_config(root)
 
-    classifier = PromptClassifier(model_name=config.router_model)
+    doc_libraries = build_firewall_doc_libraries(config)
+    logger.info(
+        "[节点=bootstrap.create_pipeline] 文档库 product=%s user_guide=%s",
+        "ready" if doc_libraries.product_index is not None else "empty",
+        "ready" if doc_libraries.user_guide_index is not None else "empty",
+    )
+    classifier = PromptClassifier(
+        model_name=config.router_model,
+        doc_libraries=doc_libraries,
+    )
     retriever = LlamaIndexCodeRetriever(
         codebase_path=config.codebase_path,
         embedding_model=config.ollama_embedding_model,
@@ -52,5 +62,6 @@ def create_pipeline(project_root: Path | None = None) -> FeedbackPipeline:
             storage=storage,
         ),
         feature_service=FeatureService(feature_agent=feature_agent),
+        doc_libraries=doc_libraries,
     )
 

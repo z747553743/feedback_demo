@@ -15,7 +15,7 @@ from agentic_pipeline.models import (
     FeedbackRequest,
     FeedbackType,
 )
-from agentic_pipeline.providers import LlmConsultationResponder
+from agentic_pipeline.providers import FirewallDocLibraries, LlmConsultationResponder
 
 logger = logging.getLogger(__name__)
 
@@ -113,10 +113,12 @@ class FeedbackPipeline:
         classifier: FeedbackClassifier,
         bugfix_service: BugfixService,
         feature_service: FeatureService,
+        doc_libraries: FirewallDocLibraries | None = None,
     ) -> None:
         self._classifier = classifier
         self._bugfix_service = bugfix_service
         self._feature_service = feature_service
+        self.doc_libraries = doc_libraries
 
     def handle_feedback(self, request: FeedbackRequest) -> FeedbackOutcome:
         logger.info(

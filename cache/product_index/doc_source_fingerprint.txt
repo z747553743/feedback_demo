@@ -1,0 +1,1 @@
+nomic-embed-text:cs1024:ov128:firewall_introduction.md:1776507145322704352:10343

@@ -28,12 +28,16 @@ def _print_outcome(outcome: FeedbackOutcome) -> None:
     print()
 
 
-def run_cli() -> None:
-    """终端交互：一问一答；空行或 quit / exit 结束。"""
+def run_cli(project_root: Path | None = None) -> None:
+    """终端交互：一问一答；空行或 quit / exit 结束。
+
+    project_root 与 Web 模式一致：默认可执行文件所在目录，以便加载 example_code 与文档向量缓存。
+    未传入时使用当前工作目录（与 bootstrap.create_pipeline 默认一致）。
+    """
     from agentic_pipeline.bootstrap import create_pipeline
 
     configure_pipeline_logging()
-    pipeline = create_pipeline()
+    pipeline = create_pipeline(project_root)
     user_id = "interactive-user"
     cli_turns: list[dict[str, Any]] = []
     print("反馈助手已就绪。请输入问题或反馈（每轮一行）；空行或 quit / exit 退出。\n")
@@ -91,7 +95,7 @@ def main() -> None:
     root = args.project_root or Path(__file__).resolve().parent
 
     if args.cli:
-        run_cli()
+        run_cli(project_root=root)
     else:
         run_web_server(host=args.host, port=args.port, project_root=root)
 
