@@ -350,7 +350,6 @@ def _doc_vector_fingerprint(embedding_model: str, source_path: Path) -> str:
 
 def _try_load_doc_index_from_cache(
     cache_dir: Path,
-    expected_fp: str,
     embedding_model: str,
     log_label: str,
 ) -> BaseIndex | None:
@@ -361,23 +360,6 @@ def _try_load_doc_index_from_cache(
             log_label,
             cache_dir,
             detail,
-        )
-        return None
-    fp_path = cache_dir / _DOC_INDEX_FINGERPRINT_FILE
-    try:
-        cached_fp = fp_path.read_text(encoding="utf-8").strip()
-    except OSError:
-        logger.info(
-            "[节点=doc_index.%s] 无指纹文件，将尝试从 Markdown 只读构建 dir=%s",
-            log_label,
-            cache_dir,
-        )
-        return None
-    if cached_fp != expected_fp:
-        logger.info(
-            "[节点=doc_index.%s] 指纹与当前源文件/参数不一致，将重建 dir=%s",
-            log_label,
-            cache_dir,
         )
         return None
     persist_dir = str(cache_dir.resolve())
@@ -471,10 +453,10 @@ def ensure_markdown_vector_index(
     embedding_model: str,
     log_label: str,
 ) -> BaseIndex | None:
-    """缓存完整且指纹一致时仅从磁盘加载；否则只读 source_md 后重建并写入 cache_dir。"""
+    """缓存完整时仅从磁盘加载（不校验指纹）；否则只读 source_md 后重建并写入 cache_dir。"""
     fp = _doc_vector_fingerprint(embedding_model, source_md)
     loaded = _try_load_doc_index_from_cache(
-        cache_dir, fp, embedding_model, log_label
+        cache_dir, embedding_model, log_label
     )
     if loaded is not None:
         return loaded

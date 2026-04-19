@@ -1,0 +1,24 @@
+# 仅编排本应用；不包含 Ollama 服务。
+# 请在宿主机或其它机器运行 Ollama，并设置 OLLAMA_HOST（示例指向宿主机）。
+services:
+  feedback-app:
+    build: .
+    image: agentic-pipeline:latest
+    ports:
+      - "8765:8765"
+    environment:
+      # 宿主机上的 Ollama（Linux 需 Docker 20.10+ 的 host-gateway）
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+      # 火山方舟 / 其它 OpenAI 兼容接口（按实际填写或通过 env_file 注入）
+      ARK_API_KEY: ${ARK_API_KEY:-}
+      ARK_BASE_URL: ${ARK_BASE_URL:-}
+      ARK_MODEL: ${ARK_MODEL:-}
+    # 如需从文件注入密钥，取消下一行注释并确保存在 .env
+    # env_file:
+    #   - .env
+    volumes:
+      - ./data:/app/data
+      - ./cache:/app/cache
+      - ./docs/features:/app/docs/features
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

@@ -1,0 +1,25 @@
+# 版本与 IDE
+.git
+.gitignore
+.idea
+.cursorignore
+
+# 本地环境（勿把宿主机 venv 打进镜像，依赖由 Dockerfile 的 pip install 安装）
+.venv
+.deps
+.env
+.env.*
+#**/__pycache__
+#**/*.py[cod]
+**/*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+
+# 构建上下文瘦身（运行时可通过卷挂载持久化）
+data/chat_sessions
+
+# Docker 自身
+Dockerfile
+.dockerignore
+docker-compose*.yml
