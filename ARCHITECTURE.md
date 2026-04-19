@@ -25,7 +25,17 @@ demo/                                    # 项目根（main 默认可执行文�
 │   ├── config.py                        # PipelineConfig（路径与模型名等）
 │   ├── models.py                        # FeedbackRequest、分类与分支结果等数据模型
 │   ├── interfaces.py                    # FeedbackClassifier、BugAnalyzer 等抽象接口
-│   ├── providers.py                     # 分类、LlamaIndex 代码检索、文档库、Bug 分析、需求生成、JSONL 存储等
+│   ├── providers/                       # 分类、LlamaIndex 代码检索、文档库、Bug 分析、需求生成、JSONL 存储等（按类拆分为多模块）
+│   │   ├── __init__.py                  # 聚合导出，保持 `from agentic_pipeline.providers import …` 与原先单文件一致
+│   │   ├── prompt_classifier.py
+│   │   ├── llama_index_code_retriever.py
+│   │   ├── firewall_doc_libraries.py
+│   │   ├── doubao_bug_analyzer.py
+│   │   ├── sub_agent_feature_doc_generator.py
+│   │   ├── jsonl_bug_storage.py
+│   │   ├── llm_consultation_responder.py
+│   │   ├── default_config.py
+│   │   └── …                            # 如 ollama_embedding、volc_ark_openai_like、classifier_reference_docs、llm_rate_limiter 等
 │   ├── services.py                      # Consultation/Bug/Feature 服务与 FeedbackPipeline 编排
 │   ├── web_server.py                    # aiohttp：静态资源、REST、WebSocket
 │   └── chat_history.py                  # 会话历史格式化与持久化（data/chat_sessions/）
@@ -86,7 +96,7 @@ WebSocket 场景下可先单独返回分类结果，再异步完成 Bug/需求�
 ## 核心抽象与装配关系
 
 - **接口**（`interfaces.py`）：`FeedbackClassifier`、`ConsultationResponder`、`CodeRetriever`、`BugAnalyzer`、`BugStorage`、`FeatureDocAgent`。
-- **实现**（`providers.py`）：如基于提示词与文档 RAG 的分类器、LlamaIndex 代码检索、Doubao/ARK 兼容链路下的分析与需求子代理、JSONL Bug 存储等。
+- **实现**（`providers/` 包）：如基于提示词与文档 RAG 的分类器、LlamaIndex 代码检索、Doubao/ARK 兼容链路下的分析与需求子代理、JSONL Bug 存储等（源码按模块拆在 `providers/*.py`，对外仍通过包根导入）。
 - **编排**（`services.py`）：`FeedbackPipeline` 串联分类与分支；`bootstrap.create_pipeline` 负责实例化并注入默认 `PipelineConfig`（见 `providers.default_config`）。
 
 ---

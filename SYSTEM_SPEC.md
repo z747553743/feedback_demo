@@ -26,7 +26,7 @@
 | `agentic_pipeline/web_server.py` | 静态 H5、`/api/*`、`/ws` |
 | `agentic_pipeline/services.py` | `FeedbackPipeline` 与分支服务编排 |
 | `agentic_pipeline/interfaces.py` | 抽象接口 |
-| `agentic_pipeline/providers.py` | 分类、检索、Bug 分析、需求生成、存储等实现 |
+| `agentic_pipeline/providers/` | 分类、检索、Bug 分析、需求生成、存储等实现（包，`__init__.py` 导出与原单文件同名符号） |
 | `agentic_pipeline/models.py` | `FeedbackRequest`、`ClassificationResult`、`BugRecord` 等 |
 | `agentic_pipeline/chat_history.py` | 按用户持久化会话（JSONL） |
 | `example_code/firewall/` | **默认被索引的代码库**（向量缓存 `cache/code_index`） |
@@ -101,7 +101,7 @@ flowchart TB
         FSVC["FeatureService"]
     end
 
-    subgraph infra["providers.py"]
+    subgraph infra["providers/ 包"]
         CLS["PromptClassifier + 文档 RAG"]
         RET["LlamaIndexCodeRetriever"]
         BUG["DoubaoBugAnalyzer"]
@@ -186,7 +186,7 @@ sequenceDiagram
 
 ### 5.1 咨询分支说明（与需求文档差异）
 
-`LlmConsultationResponder` 已在 `providers.py` 实现，但 **`FeedbackPipeline.finalize_after_classify` 在 `CONSULTATION` 分支未调用它**，对外话术主要来自分类器的 `reason`；`consultation_reply.message` 为空。若需「分类 + 独立咨询大模型」，需在流水线中显式接入。
+`LlmConsultationResponder` 已在 `providers/` 包（`llm_consultation_responder.py`）中实现，但 **`FeedbackPipeline.finalize_after_classify` 在 `CONSULTATION` 分支未调用它**，对外话术主要来自分类器的 `reason`；`consultation_reply.message` 为空。若需「分类 + 独立咨询大模型」，需在流水线中显式接入。
 
 ### 5.2 配置与环境变量（常用）
 
@@ -205,7 +205,7 @@ sequenceDiagram
 
 ## 6. 待优化建议（维护 backlog）
 
-1. **文档同步**：更新根目录 `ARCHITECTURE.md`，或改为指向本文档，避免「未实现」误导。  
+1. **文档同步**：保持 `ARCHITECTURE.md` / 本文档与代码结构一致（如 `providers/` 包拆分后路径说明）。  
 2. **咨询链路**：按需接入 `LlmConsultationResponder`（可带 RAG），统一 API 字段与前端展示。  
 3. **死代码**：`ConsultationService` 未在 `bootstrap` 中使用，可接入或删除。  
 4. **Feature 上下文**：需求生成中「对话记录」字段与分类器摘要格式是否统一，可再评审。  
@@ -221,3 +221,4 @@ sequenceDiagram
 | 日期 | 说明 |
 |------|------|
 | 2026-04-18 | 初版并对齐代码库；增补 §2.1（运行时依赖、外部服务、本地持久化存储） |
+| 2026-04-19 | `providers.py` 拆分为 `agentic_pipeline/providers/` 包；同步目录表、架构图与咨询分支说明 |
